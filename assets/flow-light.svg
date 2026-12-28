@@ -1,0 +1,94 @@
+<svg width="1200" height="230" viewBox="0 0 1200 230" fill="none" xmlns="http://www.w3.org/2000/svg" font-family="Inter, -apple-system, 'Segoe UI', 'Liberation Sans', 'Noto Sans', sans-serif">
+  <title>nightwatch workflow: Watch, Isolate, Repair and Verify, Land</title>
+  <defs>
+    <radialGradient id="flowBgLight" cx="600" cy="0" r="760" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#F3F6FF"/>
+      <stop offset="0.62" stop-color="#F8FAFF"/>
+      <stop offset="1" stop-color="#FFFFFF"/>
+    </radialGradient>
+    <linearGradient id="cardBgLight" x1="0" y1="28" x2="0" y2="202" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#F8FAFF"/>
+    </linearGradient>
+    <linearGradient id="iconGradLight" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#4F46E5"/>
+      <stop offset="1" stop-color="#0284C7"/>
+    </linearGradient>
+    <linearGradient id="arrowGradLight1" x1="300" y1="115" x2="326" y2="115" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#4F46E5"/>
+      <stop offset="1" stop-color="#0284C7"/>
+    </linearGradient>
+    <linearGradient id="arrowGradLight2" x1="588" y1="115" x2="614" y2="115" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#4F46E5"/>
+      <stop offset="1" stop-color="#0284C7"/>
+    </linearGradient>
+    <linearGradient id="arrowGradLight3" x1="876" y1="115" x2="902" y2="115" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#4F46E5"/>
+      <stop offset="1" stop-color="#0284C7"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="8" y="8" width="1184" height="214" rx="22" fill="url(#flowBgLight)" stroke="#E2E8F0" stroke-width="1.2"/>
+
+  <g>
+    <rect x="42" y="28" width="252" height="174" rx="16" fill="url(#cardBgLight)" stroke="#DCE3F2" stroke-width="1.2"/>
+    <g transform="translate(64 44)" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="5" cy="22" r="2.7" fill="#0284C7"/>
+      <path d="M12 13A9 9 0 0 1 12 31" stroke="url(#iconGradLight)" stroke-width="2.2"/>
+      <path d="M19 8A16 16 0 0 1 19 36" stroke="url(#iconGradLight)" stroke-width="2.2"/>
+      <path d="M26 3A23 23 0 0 1 26 41" stroke="url(#iconGradLight)" stroke-width="2.2"/>
+    </g>
+    <text x="64" y="104" fill="#0F172A" font-size="18.5" font-weight="700">01 Watch</text>
+    <text x="64" y="128" fill="#475569" font-size="12.2">CI, logs, cron</text>
+    <text x="64" y="145" fill="#475569" font-size="12.2">&amp; signed webhooks</text>
+  </g>
+
+  <g>
+    <rect x="330" y="28" width="252" height="174" rx="16" fill="url(#cardBgLight)" stroke="#DCE3F2" stroke-width="1.2"/>
+    <g transform="translate(352 44)" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="4" y="2" width="40" height="34" rx="9" stroke="#4F46E5" stroke-opacity="0.65" stroke-width="1.6"/>
+      <circle cx="16" cy="12" r="3" fill="#4F46E5"/>
+      <circle cx="16" cy="28" r="3" fill="#4F46E5"/>
+      <circle cx="31" cy="12" r="3" fill="#0284C7"/>
+      <path d="M16 15V25M16 21C23 21 31 20 31 15" stroke="#64748B" stroke-width="1.5"/>
+    </g>
+    <text x="352" y="104" fill="#0F172A" font-size="18.5" font-weight="700">02 Isolate</text>
+    <text x="352" y="128" fill="#475569" font-size="12.2">External Git worktree,</text>
+    <text x="352" y="145" fill="#475569" font-size="12.2">clean base</text>
+  </g>
+
+  <g>
+    <rect x="618" y="28" width="252" height="174" rx="16" fill="url(#cardBgLight)" stroke="#DCE3F2" stroke-width="1.2"/>
+    <g transform="translate(640 44)" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M14 4H32M18 4V15L8 31Q6 35 11 35H35Q40 35 38 31L28 15V4" stroke="url(#iconGradLight)" stroke-width="1.8"/>
+      <path d="M17 25L22 30L31 20" stroke="#059669" stroke-width="2.6"/>
+    </g>
+    <text x="640" y="104" fill="#0F172A" font-size="18.5" font-weight="700">03 Repair &amp; Verify</text>
+    <text x="640" y="128" fill="#475569" font-size="12.2">Your agent +</text>
+    <text x="640" y="145" fill="#475569" font-size="12.2">strict checks</text>
+  </g>
+
+  <g>
+    <rect x="906" y="28" width="252" height="174" rx="16" fill="url(#cardBgLight)" stroke="#DCE3F2" stroke-width="1.2"/>
+    <g transform="translate(928 44)" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M4 19L41 5L31 34L21 23Z" fill="url(#iconGradLight)" fill-opacity="0.12" stroke="url(#iconGradLight)" stroke-width="1.8"/>
+      <path d="M21 23L41 5" stroke="#0284C7" stroke-width="1.6"/>
+    </g>
+    <text x="928" y="104" fill="#0F172A" font-size="18.5" font-weight="700">04 Land</text>
+    <text x="928" y="128" fill="#475569" font-size="12.2">Auto-apply, PR or</text>
+    <text x="928" y="145" fill="#475569" font-size="12.2">Telegram approval</text>
+    <line x1="928" y1="153" x2="1136" y2="153" stroke="#E2E8F0" stroke-width="1"/>
+    <text x="928" y="167" fill="#475569" font-size="9.2">Auto-apply · target branch</text>
+    <text x="928" y="181" fill="#475569" font-size="9.2">Auto-PR · pr_mode = true</text>
+    <text x="928" y="195" fill="#475569" font-size="9.2">Telegram · propose mode</text>
+  </g>
+
+  <g stroke-linecap="round" stroke-linejoin="round">
+    <line x1="300" y1="115" x2="319" y2="115" stroke="url(#arrowGradLight1)" stroke-width="2"/>
+    <polygon points="317,110 326,115 317,120" fill="url(#arrowGradLight1)"/>
+    <line x1="588" y1="115" x2="607" y2="115" stroke="url(#arrowGradLight2)" stroke-width="2"/>
+    <polygon points="605,110 614,115 605,120" fill="url(#arrowGradLight2)"/>
+    <line x1="876" y1="115" x2="895" y2="115" stroke="url(#arrowGradLight3)" stroke-width="2"/>
+    <polygon points="893,110 902,115 893,120" fill="url(#arrowGradLight3)"/>
+  </g>
+</svg>
