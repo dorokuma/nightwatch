@@ -1,0 +1,156 @@
+# Nightwatch Declarative Autopilot Configuration
+# Place as `nightwatch.toml` in your repository root or pass via `--config`.
+
+[repo]
+name = "my-service"
+path = "."
+default_branch = "main"
+remote_repo = "acme/my-service"
+playbooks_dir = ".nightwatch/playbooks"
+
+[daemon]
+state_dir = ""                  # Defaults to $XDG_DATA_HOME/nightwatch (MUST be outside repo.path)
+listen_addr = "127.0.0.1:7420"  # Headless native webhook ingress (/webhooks/github|sentry|gitlab & /v1/events)
+autonomy_mode = "propose"       # "shadow" | "diagnose" | "propose" | "autopilot" (zero-human closed loop)
+webhook_secret = ""             # Standard Webhooks HMAC-SHA256 secret (/v1/events & /webhooks/standard)
+github_webhook_secret = ""      # GitHub X-Hub-Signature-256 secret (/webhooks/github)
+sentry_client_secret = ""       # Sentry Sentry-Hook-Signature secret (/webhooks/sentry)
+gitlab_webhook_token = ""       # GitLab X-Gitlab-Token secret (/webhooks/gitlab)
+worker_concurrency = 2
+lease_ttl_sec = 45
+poll_interval_ms = 250
+
+[debounce]
+quiet_period_ms = 5000          # Wait 5s of silence to coalesce burst error events
+max_wait_ms = 30000             # Force dispatch after 30s under continuous event storms
+cooldown_sec = 300              # Per-branch+fingerprint post-completion cooldown
+max_autonomous_hops = 1         # Iron law: autonomous outputs never spark secondary runs
+
+[budget]
+max_turns_per_run = 15
+max_self_heal_attempts = 2      # Initial proposal + up to 2 gate-feedback repair attempts (<= 3 gates)
+max_run_cost_usd = 1.50
+run_wall_timeout_sec = 600
+max_hourly_runs_per_repo = 6
+max_hourly_cost_usd = 5.00
+max_daily_cost_usd = 15.00
+circuit_failure_threshold = 3   # Consecutive fingerprint failures before tripping OPEN
+circuit_base_backoff_sec = 300
+
+[worktree]
+max_concurrent_per_repo = 2
+setup_cmd = ""                  # Optional idempotent hydration hook (e.g., "pnpm install --frozen-lockfile --prefer-offline")
+passthrough_env = []            # Explicit allowlist of extra host env vars for setup_cmd/verify_cmd (never NIGHTWATCH_* or SSH_AUTH_SOCK)
+approval_ttl_hours = 72
+postmortem_ttl_hours = 12
+
+[gate]
+verify_cmd = "make check"
+baseline_check = true           # Flake Shield: run verify_cmd on clean base_sha first; exit 0 => skip LLM ($0)
+timeout_sec = 300
+max_changed_files = 5
+max_changed_lines = 150
+protected_paths = [
+  "Makefile",
+  "GNUmakefile",
+  ".github/**",
+  ".gitlab-ci.yml",
+  "nightwatch.toml",
+  ".nightwatch/**",
+  ".pig/**",
+  ".gemini/**",
+  "AGENTS.md",
+  "CLAUDE.md",
+  ".env*",
+  ".gitmodules",
+]
+
+[agent]
+# Supported native engines: "agy" | "pig" | "pi" | "claude" | "codex" | "exec"
+engine = "agy"
+model = ""                      # Optional model override (e.g. "helium", "neon" for agy, or provider/model for pig)
+effort = ""                     # Optional reasoning effort for agy (low|medium|high|xhigh)
+command = ""                    # Custom executable path or shell command when engine = "exec"
+args = []
+fallback_engine = "pig"         # Automatic cross-engine failover when primary errors/timeouts/hits quota
+fallback_model = ""
+fallback_command = ""
+estimated_cost_per_attempt_usd = 0.15
+
+[autopilot]
+# Active when daemon.autonomy_mode = "autopilot" (deterministic zero-human closed loop)
+max_risk_level = "LOW"           # "LOW" | "MEDIUM" (HIGH always escalates to human)
+max_risk_score = 35              # 0..100 deterministic risk score ceiling
+max_changed_files = 3
+max_changed_lines = 80
+verify_repeats = 2               # Consecutive passing verify_cmd runs required (defeats flaky fixes)
+require_fail_to_pass = true      # Require baseline reproduction failure before patch turns green
+deny_paths = [
+  "**/migrations/**",
+  "**/auth/**",
+  "**/security/**",
+  "go.mod",
+  "go.sum",
+  "package.json",
+  "package-lock.json",
+  "pnpm-lock.yaml",
+  "Dockerfile*",
+]
+allow_paths = []                 # Optional whitelist; if non-empty, ALL touched paths must match
+max_hourly_auto_applies = 3      # Velocity rate-limit brake
+max_daily_auto_applies = 12
+fresh_base_reverify = true       # Bors-NG rule: merge onto fresh HEAD & re-verify combined tree before landing
+post_apply_verify = true         # Argo Rollouts rule: verify landed commit in clean detached worktree
+post_apply_cmd = ""              # Optional post-apply smoke/canary command (defaults to gate.verify_cmd)
+soak_seconds = 0                 # Optional soak wait before post-apply health verification
+auto_rollback_on_failure = true  # Instant UndoZeroTouchApply + circuit OPEN + negative fix_memory on failure
+auto_push = false                # Explicit opt-in git push ONLY after post-apply verification passes
+auto_push_remote = "origin"
+pr_mode = false                  # For branch-protected repos: push nightwatch/auto-* branch & open PR via `gh` instead of advancing main directly
+pr_draft = false                 # Open PRs as drafts when pr_mode = true
+pr_auto_merge = false            # Enable `gh pr merge --auto --squash` when pr_mode = true
+allow_unsandboxed_engine = false # Fail-closed for write engines without native --sandbox or Linux bwrap in autopilot
+reviewer_enabled = false         # Optional independent read-only adversarial diff review (veto-only)
+reviewer_engine = "pig"          # Defaults to fallback_engine or primary engine in read-only mode
+reviewer_model = ""
+min_review_confidence = 75       # 0..100 confidence threshold
+notify_mode = "silent_receipt"   # "silent_receipt" | "digest_only" | "always" (rollbacks always alert)
+digest_interval_minutes = 0      # Optional periodic quiet Telegram digest (e.g. 1440 = daily)
+maintenance_interval_minutes = 30
+
+[watchers.health_probe]
+enabled = false                  # Zero-webhook continuous HEAD health monitoring in ephemeral worktree
+interval_sec = 120
+command = ""                     # Defaults to gate.verify_cmd
+branch = ""                      # Defaults to repo.default_branch
+only_on_head_change = true       # 0 CPU waste when HEAD has not moved
+
+[watchers.log_tail]
+enabled = false                  # Offset-persisted runtime log tailer (handles log rotation)
+interval_sec = 10
+paths = []                       # e.g. ["/var/log/my-service/error.log"]
+error_pattern = "(?i)(panic:|fatal:|exception|traceback|\\bERROR\\b|\\bFAIL\\b)"
+
+[watchers.github_actions]
+enabled = false                  # Zero-NAT outbound GitHub Actions failure poller
+interval_sec = 60
+repo = ""                        # Defaults to repo.remote_repo ("owner/repo")
+branch = ""
+token = ""                       # Or set NIGHTWATCH_GITHUB_TOKEN / GITHUB_TOKEN env var
+
+[delivery.jsonl]
+enabled = true
+
+[delivery.webhook]
+enabled = false
+url = "https://example.internal/hooks/nightwatch"
+secret = ""
+
+[delivery.telegram]
+enabled = false
+bot_token = ""                  # Or set NIGHTWATCH_TELEGRAM_BOT_TOKEN env var
+chat_id = ""                    # Or set NIGHTWATCH_TELEGRAM_CHAT_ID env var
+allowed_user_ids = []           # REQUIRED for Telegram control (fail-closed when empty): numeric Telegram user IDs allowed to control Nightwatch
+long_polling = true             # Zero-public-IP bidirectional control plane via outbound getUpdates
+poll_timeout_sec = 15
+live_progress = true            # Edit one single silent progress message in-place into the final Decision Card

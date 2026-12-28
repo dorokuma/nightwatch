@@ -1,0 +1,186 @@
+# Nightwatch 架构设计蓝图（Architecture Blueprint v0.1）
+
+> **一句话定位**：Nightwatch 是一个零外部集群依赖、单静态二进制（Go + SQLite WAL）的事件驱动研发后台自治守护进程（Event-Driven Dev Autopilot Daemon）。它在不打扰开发者主工作区的前提下，静默消费 CI 失败与异常日志流，穿过五层防死循环与双计时器防抖漏斗，在外部隔离 `git worktree` 中调度可插拔无头 Coding Agent 引擎，强制通过防篡改确定性门禁（`make check`），并将结果浓缩为一屏高信噪比审批决策卡片实现 10 秒闭环。
+
+---
+
+## 1. 核心架构不变量（System Invariants）
+
+Nightwatch 的所有模块实现与测试断言必须无条件满足以下六大不变量：
+
+1. **Invariant 1 — 主工作区神圣不可侵犯（Zero Main-Worktree Pollution）**  
+   后台排查、补丁生成、门禁测试及失败回滚全程在主仓库目录树之外（默认 `$XDG_DATA_HOME/nightwatch/worktrees/<repo_id>/<run_id>`）的游离 `git worktree --detach` 中执行；严禁修改主工作区 `HEAD`、`.git/index`、未提交缓冲区，严禁在验证与导出前向 `refs/heads/*` 创建垃圾分支。
+2. **Invariant 2 — 自治单跳防自激闭环（Single-Hop Autonomous DAG）**  
+   凡命中内部工作路径（L1）、Bot 身份签名（L2）、`X-Nightwatch-Run-ID` / `[skip nightwatch]` 水印（L3）、本地因果产物账本 `hop_count >= max_autonomous_hops`（默认 `1`，L4）或指纹冷却窗口（L5）的事件，必须在摄取入口被确定性静默丢弃。
+3. **Invariant 3 — 耐用可恢复且外部副作用至多一次（Durable Single-Node Execution）**  
+   所有状态变更经由本地 SQLite WAL（`1 Writer BEGIN IMMEDIATE + N Readers`）配合 `boot_uuid` 租约与单调递增 `fencing_token` 提交；外部通知与分支写回通过 `run_steps` 两阶段意图账本（`INTENT_LOGGED -> COMPLETED`）保护，任意时刻进程 `SIGKILL` 重启后零丢单、零双发，且处于 `AWAITING_APPROVAL` 挂起期消耗 `0%` CPU。
+4. **Invariant 4 — 未过双阶确定性门禁绝不交付补丁（Dual-Stage Deterministic Gate）**  
+   无头 Agent 引擎零写凭据运行，无权自判成功。宿主必须在执行门禁命令**之前**通过 **Pre-Gate 受保护路径审计**（防篡改 `Makefile`/`.github/**` 触发宿主机 RCE），在 `make check` 返回退出码 `0` **之后**通过 **Post-Gate 反奖励作弊审计**（禁删测试文件、禁增 `.skip`/`t.Skip`/`nolint` 等跳过指令、校验爆炸半径与基线线性历史），方可进入 `AWAITING_APPROVAL`。
+5. **Invariant 5 — 有界预算与防震荡干净降级（Bounded Budget & Clean Escalation）**  
+   受四维微美元硬预算断路器、指纹半开退避断路器与最多 `2` 次自愈重试（总计 $\le 3$ 次门禁）约束；一旦触发错误指纹重复/乒乓震荡、Tree OID 循环或爆炸半径越界，立即 `git reset --hard base_sha` 清理残次改动，降级为不含合入按钮的 `DIAGNOSED_BLOCKED` 诊断卡。
+6. **Invariant 6 — 零冲突无损合入（Zero-Touch Safe Merge）**  
+   人类触发 `Approve` 时，先通过 SQLite 乐观锁 CAS（`card_id, expected_rev`）防跨通道双点，再用 `git merge-tree --write-tree` 做零工作树内存冲突预检，并结合 `git worktree list --porcelain` 三路分流（未检出分支走原子 `update-ref`；主工作区当前检出分支在零脏文件交集下走安全 `--ff-only`；存在交集或代码冲突自动降级物化 `refs/heads/nightwatch/fix-<short_id>`）。
+
+---
+
+## 2. 端到端系统拓扑图（End-to-End Topology）
+
+```mermaid
+flowchart TB
+    subgraph Sources["外部与本地事件源"]
+        WH["HTTP Webhook (CI Failed / Sentry / Custom HMAC)"]
+        CLI_EMIT["CLI / Log Pipe (nightwatch emit)"]
+    end
+
+    subgraph Guard["1. 摄取、防环与防抖治理层 (internal/ingest + internal/store)"]
+        FUNNEL["5-Layer Anti-Loop Funnel\n(Path -> Bot Actor -> Trailer -> Hop>=1 Ledger -> Cooldown)"]
+        FP["Sentry-Style Fault Fingerprinter\n(in_app Frames + Line-Drift Immunity + Noise Scrub)"]
+        DEB["Dual-Timer Debounce Bucket\n(quiet_period + max_wait + Head/Tail Reservoir Sampling)"]
+        SUPER["Phase-Aware Supersede & Pre-Flight Budget/Circuit Check"]
+    end
+
+    subgraph Engine["2. SQLite WAL 耐用状态机与工作区执行层 (internal/store + worktree + agent + gate)"]
+        FSM[("SQLite WAL Durable Store\n(1 Writer BEGIN IMMEDIATE + N Readers)\nruns / run_steps / decision_cards / circuits")]
+        WT["Isolated Worktree Manager\n($XDG_DATA_HOME/worktrees --detach + lock + refs/nightwatch/runs/*)"]
+        AE["Pluggable AgentEngine Seam\n(Zero-Cred Env Scrub + PGID Timeout)\nAdapters: agy | pig | pi | claude | codex | exec"]
+        GATE["Dual-Stage Verification Gate\nStage 1: Pre-Gate Protected Paths\nExec: make check + Secret Scrubber + Tail Extract\nStage 2: Post-Gate Anti-Tamper & 4D Thrash Guard"]
+    end
+
+    subgraph UX["3. 高信噪比交付与多通道控制面 (internal/delivery + cmd/nightwatch)"]
+        CARD["5-Section Decision Card & CAS State\n(VERIFIED_READY vs DIAGNOSED_BLOCKED)"]
+        APPLY["Zero-Touch Git Applier\n(git merge-tree --write-tree + 3-Way Safe Apply)"]
+        CH["Pluggable Channels\nCLI Inbox | JSONL Sink | Standard HMAC Webhook | Telegram Bot"]
+    end
+
+    WH & CLI_EMIT --> FUNNEL --> FP --> DEB --> SUPER --> FSM
+    FSM <--> WT
+    WT --> AE --> GATE
+    GATE -- "Retry (<=2) with Tail Feedback" --> AE
+    GATE -- "Verified Green OR Escalated Blocked" --> CARD
+    CARD --> CH
+    CH -- "Approve / Reject / Refine / Takeover (CAS rev)" --> APPLY
+    APPLY --> FSM
+```
+
+---
+
+## 3. 深层模块划分与契约接缝（Deep Modules & Seams）
+
+遵循 **Deep Modules（小接口、深实现、接缝即测试面）** 设计原则，代码库划分为高内聚模块与单一命令入口：
+
+```text
+nightwatch/
+├── cmd/nightwatch/          # 单一二进制 CLI（init/doctor/demo/daemon/telegram test/mode/memory/trace/approve/undo/refine/takeover）
+├── internal/
+│   ├── config/              # TOML 声明式配置解析、环境变量密钥注入、四级自治模式（shadow/diagnose/propose/autopilot）与安全边界校验
+│   ├── ingest/              # 污点清洗、五层防自激漏斗、抗行号漂移指纹、原生 GitHub/Sentry/GitLab Webhook 验签解析
+│   ├── watcher/             # 零人工主动感知器（隔离 Worktree HealthProbe、偏移持久化 LogTail、免公网 IP GitHub Actions 轮询）
+│   ├── playbook/            # 仓库级 .nightwatch/playbooks/*.md 声明式 Playbook 解析与宿主安全防火墙（只紧不松，永不可提权至 autopilot）
+│   ├── policy/              # 纯确定性 Autopilot 策略与量化风险评分引擎（0..100 分值、路径防火墙、爆炸半径、速率上限、评审阈值）
+│   ├── store/               # SQLite WAL 单写多读池、防抖桶、耐用 FSM、步骤账本、情景修复记忆（fix_memory）、自动合入台账与自动维护
+│   ├── worktree/            # 外部游离 Git Worktree、-pgid 执行器、Bors 最新基线内存合并复验、Post-Apply 独立验证、三路无损合入与秒级撤回
+│   ├── agent/               # AgentEngine 窄接口 + agy/pig/pi/claude/codex/exec + 跨引擎自动容灾（FallbackEngine）+ 只读对抗 Diff 评审
+│   ├── gate/                # Pre-Gate 受保护路径审计、多次连绿防抖执行（verify_repeats）、Secret Scrubber、Post-Gate 防作弊与 4D 震荡检测
+│   ├── delivery/            # 五段式决策卡片、富格式 Telegram HTML 卡片、ForceReply Refine、全套斜杠指令（含 /digest /memory）与长轮询控制面
+│   ├── doctor/              # 宿主机与仓库确定性体检（Git >= 2.38、agy/pig 引擎探测、门禁校验、栈自动探测）
+│   └── daemon/              # 无头主调度循环、基线抖动盾、8 环零介入 Autopilot 闭环编排（含 Post-Apply 自动回滚）、定时维护与低噪日报
+└── docs/                    # 调研报告 (research/01..06)、架构决策记录 (adr/0001..0004) 与本文档
+```
+
+### 3.1 `internal/ingest` — 事件净化、五层防环与故障指纹深层模块
+
+- **对外窄接口（Interface）**：
+  - `EvaluateInbound(event TriggerEvent, history CausalityLookup) IngestVerdict`：一站式完成污点字符清洗（剥离零宽控制字符与危险 ANSI 转义）、五层防环漏斗裁决（返回 `Allowed` 或精确的 `DropReason`）、`ConcurrencyKey` 推导以及 32 字符归一化 `FaultFingerprint` 计算。
+- **内部隐藏复杂度（Deep Implementation）**：
+  1. **五层防环漏斗**：L1 内部工件路径（`.git/`、`worktrees/`、`*.sqlite*`、`*.log`）过滤 -> L2 Bot Actor/Author（`nightwatch[bot]`、`dependabot[bot]` 等）过滤 -> L3 Git Commit Trailers（`X-Nightwatch-Run-ID`、`Generated-By: nightwatch`、`[skip nightwatch]`）与隐藏 HTML 水印识别 -> L4 查询 `autonomous_artifacts` 表校验 `hop_count >= max_autonomous_hops (1)` -> L5 冷却期抑制。
+  2. **跨语言堆栈归一化指纹**：自动解析 Go、Python、TypeScript/Node.js、Rust 报错堆栈，区分 `in_app` 业务帧与第三方库帧（`node_modules/`、`site-packages/`、`/pkg/mod/`），剥离 ISO 时间戳、UUID、十六进制指针地址、临时路径与绝对行号漂移，输出高稳定性的 `FaultFingerprint`。
+
+### 3.2 `internal/store` — SQLite WAL 耐用状态机、防抖桶与双断路器深层模块
+
+- **对外窄接口（Interface）**：
+  - 防抖与抢占：`IngestIntoDebounce(...)`、`FlushDueBuckets(now)`、`SupersedeStaleRuns(concurrencyKey, newBaseSHA)`；
+  - 租约与耐用生命周期：`RecoverOrphansOnBoot(currentBootUUID)`、`ClaimNextQueuedRun(workerOwner, leaseTTL)`、`HeartbeatRun(runID, fencingToken, leaseTTL)`、`RecordStepIntent(...)`、`CompleteStep(...)`、`TransitionRun(...)`；
+  - 预算与指纹断路器：`CheckPreFlightBudgetAndCircuit(...)`、`RecordUsageAndOutcome(...)`；
+  - 决策卡片 CAS：`CreateDecisionCard(...)`、`ApplyCardDecisionCAS(cardID, expectedRev, intent)`。
+- **内部隐藏复杂度（Deep Implementation）**：
+  - **双池连接拓扑**：`writerDB` 强制 `SetMaxOpenConns(1)` 且所有写操作封装在 `BEGIN IMMEDIATE` 短事务中；`readerDB` 支持并发只读查询；固化 `journal_mode=WAL`、`synchronous=NORMAL`、`busy_timeout=5000`、`foreign_keys=ON`。
+  - **蓄水池防抖桶**：维护 `first_seen_ms`、`fire_at_ms = min(now + quiet_period, first_seen + max_wait)`、`coalesced_count` 及首尾代表性样本 JSON，兼顾 500:1 风暴折叠与零饥饿发车。
+  - **四维微美元账本 + 指纹三态断路器**：使用整数微美元（`1 USD = 1,000,000 micros`）消除浮点累积误差；指纹连续失败 `K` 次进入 `OPEN` 指数退避，且仅在退避到期 **并检测到新人类基线 Commit**（或人工强制解锁）时转入 `HALF_OPEN`。
+
+### 3.3 `internal/worktree` — 隔离 Git 工作树与零破坏合入深层模块
+
+- **对外窄接口（Interface）**：
+  - `Prepare(ctx, repoPath, runID, baseRef) (*Workspace, error)`
+  - `ExecInGroup(ctx, dir, env, cmd) (ExecResult, error)`
+  - `ResetClean(ctx, ws)` / `CommitCandidate(ctx, ws, meta) (commitSHA, treeOID, diffText, stats, error)`
+  - `Teardown(ctx, ws)` / `ReconcileOrphans(ctx, repoPath, activeRunIDs)`
+  - `ApplyZeroTouch(ctx, repoPath, targetBranch, patchSHA, runShortID) (ApplyOutcome, error)`
+- **内部隐藏复杂度（Deep Implementation）**：
+  - 按 `repoPath` 维护进程内 `RepoRefMutex` 并统一注入 `-c gc.auto=0 -c maintenance.auto=0` 根治并发 `.git/packed-refs.lock` 争用；
+  - 外部目录 `--detach` 检出 + `git worktree lock` + `refs/nightwatch/runs/<run_id>` 保活 + 可选 `setup_cmd` 水合与槽位端口环境变量（`PORT=0`、`TMPDIR`）注入；
+  - 独立进程组 `syscall.Setpgid` 执行与撤单级联清理（`SIGTERM(-pgid) -> grace -> SIGKILL(-pgid)`）；
+  - `ApplyZeroTouch` 基于 `git merge-tree --write-tree` 与 `git worktree list --porcelain` 实现三路零破坏合入与自动冲突分支降级。
+
+### 3.4 `internal/agent` — 可插拔无头 Coding Agent 接缝（Real Seam with Multiple Adapters）
+
+- **接缝接口（Seam Interface）**：
+  ```go
+  type Engine interface {
+      Name() string
+      Propose(ctx context.Context, req ProposeRequest) (ProposeResult, error)
+  }
+  ```
+- **具体适配器（Adapters）**：
+  1. `agy`（默认一等公民）：封装 `agy --print ... --output-format json --json-schema ... --mode auto|plan --sandbox --disable-slash-commands`（在 `diagnose` 只读模式下自动切为 `--mode plan`，支持 `model` 与 `effort` 覆盖）；
+  2. `pig` / `pi`（一等公民）：封装 `pig --mode json --no-session -p ...` 并流式解析 JSONL 事件流与 `$NIGHTWATCH_DIAGNOSIS_OUT`；
+  3. `claude` / `codex` / `exec`：兼容 Claude Code、Codex CLI 及自定义脚本引擎；
+  4. `FuncEngine`：确定性本地测试替身（支持在集成测试中模拟一次修复成功、首轮失败次轮自愈、篡改 `Makefile`、注入 `.skip` 作弊、无限震荡等全谱系场景）。
+- **零写凭据清洗**：所有外部子进程启动前强制关闭 `stdin`（`/dev/null`），并通过 `ScrubbedEnv` 剥离 `GITHUB_TOKEN`、`GH_TOKEN`、`SSH_AUTH_SOCK`、`AWS_*` 及生产 `.env` 密钥。
+
+### 3.5 `internal/gate` — 双阶防作弊验证门禁与四维防震荡裁判
+
+- **对外窄接口（Interface）**：
+  - `VerifyCandidate(ctx, VerifyInput) (GateReport, error)`
+  - `EvaluateThrashing(history []AttemptSnapshot, current GateReport, limits Limits) (shouldStop bool, reason string)`
+- **内部隐藏复杂度（Deep Implementation）**：
+  1. **Pre-Gate 受保护路径硬拦截**：在运行 `make check` 前比对工作区全部变更路径（含未追踪文件），拦截 `Makefile`、`GNUmakefile`、`.github/**`、`.gitlab-ci.yml`、`.nightwatch*`、`nightwatch.toml`、`AGENTS.md`、`.env*`、`.gitmodules` 及 Linter 裁判配置修改；
+  2. **宿主门禁运行、Secret Scrubber 与尾优先提取**：独立进程组运行 `verify_cmd`（默认 `make check`），脱敏高熵密钥（`sk-*`、`ghp_*`、`AKIA*` 及显式敏感值），保留关键报错帧与末尾汇总输出；
+  3. **Post-Gate 反奖励作弊审计**：硬拦截测试文件删除、新增跳过/屏蔽指令（`.skip(`、`it.only(`、`t.Skip(`、`pytest.mark.skip`、`#[ignore]`、`eslint-disable`、`// nolint`、`# type: ignore`、`os.Exit(0)`、`sys.exit(0)` 等）及基线分叉改写；
+  4. **确定性爆炸半径打分与 4D 震荡熔断**：自动计算 `LOW / MEDIUM / HIGH` 风险徽章；检测错误指纹停滞/A-B-A 乒乓震荡、Tree OID 重复与文件/行数爆炸半径越界。
+
+### 3.6 `internal/delivery` & `internal/daemon` — 高信噪比卡片、多通道投递与守护主循环
+
+- **五段式高密度卡片**：严格区分 `VERIFIED_READY`（含 `Approve & Apply`）与 `DIAGNOSED_BLOCKED`（物理禁用合入按钮，仅提供根因、复现证据、指纹静音与终端接管路径）；
+- **多通道适配器接缝（`Channel` Seam）**：
+  1. `JSONLSinkChannel`：持久化写入本地 `cards.jsonl` 与可选终端格式化输出；
+  2. `WebhookChannel`：遵循 Standard Webhooks 规范（`webhook-id`、`webhook-timestamp`、`v1,<Base64 HMAC-SHA256>` 原始字节流签名与入站 300s 防重放验签）；
+  3. `TelegramChannel`：HTML 等宽 Diff 卡片 + `< 64 Bytes` 紧凑 `callback_data`（`nw:<act>:<short_id>:<rev>`）Inline Keyboard + 原地按钮刷新。
+- **守护主循环（`daemon.Supervisor`）**：统一协调启动孤儿恢复、防抖桶定时刷出、有界 Worker 池（支持 `context.CancelFunc` 实时响应 `Supersede` 撤单）、租约心跳续期与入站 HTTP HMAC Webhook Server。
+
+---
+
+## 4. SQLite WAL 核心数据模型（Schema DDL Summary）
+
+状态数据库默认位于 `$XDG_DATA_HOME/nightwatch/state.db`（与业务仓库完全物理隔离）：
+
+| 表名 | 主键 / 唯一约束 | 核心职责 |
+| :--- | :--- | :--- |
+| `debounce_buckets` | `bucket_key` (`repo + branch + fingerprint`) | 双计时器滑动窗口防抖、风暴计数累加与首尾样本蓄水池采样 |
+| `runs` | `run_id` | 耐用 FSM 状态、因果链（`correlation_id`, `causation_id`, `hop_count`）、租约（`lease_owner`, `lease_expires_at_ms`, `fencing_token`）、微美元预算消耗与工作树句柄 |
+| `run_steps` | `(run_id, step_seq)` + `UNIQUE(idempotency_key)` | DBOS 式步骤完成缓存与外部副作用两阶段意图日志（`INTENT_LOGGED` / `COMPLETED`） |
+| `decision_cards` | `card_id` | 乐观锁版本号 `rev`、五段式结构化卡片载荷、补丁快照 `patch_bundle`（防工作树超期驱逐丢数据）与审批状态 |
+| `autonomous_artifacts` | `artifact_key` (`kind:value`, 如 `commit:<sha>`) | 记录 Nightwatch 自身生成的一切 Commit/Branch/PR 及其 `hop_count`，支撑 L4 间接因果环路拦截 |
+| `fingerprint_circuits` | `(repo_id, fault_fingerprint)` | 指纹级连续失败计数、`CLOSED/OPEN/HALF_OPEN` 状态、`open_until_ms` 与 `last_failed_base_sha` |
+| `suppressions` | `(repo_id, fault_fingerprint)` | 用户执行 `Reject & Mute` 或完成任务后的冷却静默截止时间 |
+
+---
+
+## 5. 安全威胁模型总结（Security Threat Model）
+
+| 威胁向量 | 防御机制所在模块与代码硬边界 |
+| :--- | :--- |
+| **恶意 Issue/报错日志 Prompt Injection 诱导篡改 `Makefile` 执行宿主机 RCE** | `internal/gate` Pre-Gate 阶段在宿主调用 `make check` **之前**扫描全部变更路径，触碰 `Makefile` / `.github/**` / `.nightwatch*` 直接拒绝执行并回滚。 |
+| **Agent 窃取或通过测试输出外泄宿主环境变量密钥** | `internal/agent` 子进程环境白名单脱敏（剥离 `GITHUB_TOKEN`/`SSH_AUTH_SOCK`/`AWS_*` 等）+ `internal/gate` 输出流 `SecretScrubber` 脱敏。 |
+| **Agent 删单测或加 `.skip` 骗过退出码 `0`（Reward Hacking）** | `internal/gate` Post-Gate Diff 审计器硬拦截测试文件删除与跳过/静默原语净增。 |
+| **自触发事件风暴或 LLM 多轮死循环刷爆账单** | `internal/ingest` 5 层防环（`max_autonomous_hops=1`）+ `internal/store` 微美元四维预算硬断路器 + 指纹半开退避断路器。 |
+| **后台合入破坏开发者正在编辑的脏文件或导致 `.git/index` 反向失步** | `internal/worktree` `git merge-tree --write-tree` 预检 + `git worktree list --porcelain` 检出感知三路安全合入。 |

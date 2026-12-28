@@ -1,0 +1,24 @@
+# Binaries and build outputs
+bin/
+dist/
+/nightwatch
+*.exe
+*.test
+*.out
+coverage.txt
+
+# Local runtime state (should live in XDG data dir, guard repo tree too)
+.nightwatch/*
+!.nightwatch/playbooks/
+!.nightwatch/playbooks/**
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.db-wal
+*.db-shm
+
+# Environment secrets
+.env
+.env.*
+!.env.example
