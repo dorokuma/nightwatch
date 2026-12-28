@@ -6,15 +6,13 @@
   <img src="assets/hero-light.svg" width="100%" alt="nightwatch：仓库信号、隔离修复与验证交付">
 </picture>
 
+<p align="center"><strong>你仓库的夜班值守。一个单文件 Go 守护进程，持续监听仓库健康、CI 失败和运行日志，在隔离的 Git worktree 里修复问题。</strong></p>
+
 [English](README.md) · **简体中文**
 
 [核心功能](#核心功能) · [快速开始](#快速开始) · [自治模式](#自治模式) · [常用命令](#常用命令) · [配置说明](#配置说明) · [安全与限制](#安全与限制) · [本地开发](#本地开发)
 
 </div>
-
-# nightwatch
-
-**你仓库的夜班值守。** 一个单文件 Go 守护进程，持续监听仓库健康、CI 失败和运行日志，在隔离的 Git worktree 里修复问题。
 
 所有修复都在当前工作目录之外进行。通过检查的补丁可以直接合入目标分支、创建 Pull Request，或发到 Telegram 等你确认。
 

@@ -6,15 +6,13 @@
   <img src="assets/hero-light.svg" width="100%" alt="nightwatch: repository signals, isolated repair, verified delivery">
 </picture>
 
+<p align="center"><strong>Your repository's night shift. A single-binary Go daemon that watches repository health, CI failures, and runtime logs, then repairs defects in isolated Git worktrees.</strong></p>
+
 **English** · [简体中文](README.zh-CN.md)
 
 [Features](#features) · [Quick Start](#quick-start) · [Autonomy Modes](#autonomy-modes) · [Commands](#commands) · [Configuration](#configuration) · [Security](#security-and-limitations) · [Development](#development)
 
 </div>
-
-# nightwatch
-
-**Your repository's night shift.** A single-binary Go daemon that watches repository health, CI failures, and runtime logs, then repairs defects in isolated Git worktrees.
 
 Repairs stay outside your active working directory. Verified fixes can land on the target branch, open a pull request, or wait for your approval in Telegram.
 
