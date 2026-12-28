@@ -1,52 +1,45 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.svg">
-  <img alt="nightwatch logo" src="assets/logo-dark.svg" width="64" height="64">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/hero-light.svg">
+  <img src="assets/hero-light.svg" width="100%" alt="nightwatch: repository signals, isolated repair, verified delivery">
 </picture>
-
-# nightwatch
-
-**Single-binary Go daemon that watches repository health, CI failures, and runtime logs, repairs defects in isolated Git worktrees, and lands verified fixes automatically or via Telegram.**
-
-[![Go 1.26+](https://img.shields.io/badge/Go-1.26%2B-00ADD8?style=flat-square&labelColor=18181b&logo=go)](go.mod)
-[![Single Static Binary](https://img.shields.io/badge/Binary-Single%20Static%20(CGO%3D0)-22c55e?style=flat-square&labelColor=18181b)](#quick-start)
-[![Autopilot & Telegram](https://img.shields.io/badge/Control-Autopilot%20%2B%20Telegram-818cf8?style=flat-square&labelColor=18181b)](#autonomy-modes)
-[![License: MIT](https://img.shields.io/badge/License-MIT-fbbf24?style=flat-square&labelColor=18181b)](LICENSE)
-
-[Features](#features) · [Quick Start](#quick-start) · [Autonomy Modes](#autonomy-modes) · [Commands](#commands) · [Configuration](#configuration) · [Security](#security-and-limitations) · [Development](#development)
 
 **English** · [简体中文](README.zh-CN.md)
 
+[Features](#features) · [Quick Start](#quick-start) · [Autonomy Modes](#autonomy-modes) · [Commands](#commands) · [Configuration](#configuration) · [Security](#security-and-limitations) · [Development](#development)
+
 </div>
 
-Your active working directory stays untouched while `nightwatch` works. Every fix runs in a separate Git worktree outside the repository, passes your verification command, and either lands via direct apply, opens a pull request, or waits for one-tap approval in Telegram.
+# nightwatch
 
-```mermaid
-flowchart LR
-    Signals["Watchers & Webhooks"] --> Sandbox["Isolated Git Worktree"]
-    Sandbox --> Agent["Coding Agent (agy / pig / claude / codex)"]
-    Agent --> Verify["Verify Command & Review"]
-    Verify --> Land["Direct Apply / Auto-PR / Telegram Approval"]
-```
+**Your repository's night shift.** A single-binary Go daemon that watches repository health, CI failures, and runtime logs, then repairs defects in isolated Git worktrees.
+
+Repairs stay outside your active working directory. Verified fixes can land on the target branch, open a pull request, or wait for your approval in Telegram.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/flow-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/flow-light.svg">
+  <img src="assets/flow-light.svg" width="100%" alt="Watch signals, isolate a Git worktree, repair and verify, then apply, open a PR or request Telegram approval">
+</picture>
 
 ## Features
 
-- **Zero working-tree interference**: Runs repairs in external detached Git worktrees, so uncommitted edits and active branches in your editor never get switched or stashed.
-- **Bring your own coding agent**: Supports `agy`, `pig` (`pi`), `claude`, `codex`, or any custom CLI command, with automatic fallback to a secondary engine when the primary engine fails or hits quota limits.
-- **Strict verification before landing**: Reproduces failures on a clean base commit first to skip transient flakes, blocks edits to protected config and CI files, rejects test tampering, and requires your verification command to pass.
-- **Hands-free autopilot or Telegram approval**: Lands low-risk fixes automatically (either directly onto the target branch with post-apply verification and automatic rollback, or by opening a pull request via `gh`), or sends a structured summary card to Telegram for approval, refinement, or undo.
-- **Single static binary**: Ships as a ~13 MB zero-CGO binary with an embedded SQLite database and outbound Telegram long polling, requiring no Docker cluster, Redis, or public webhook IP.
+| Built for the night shift | Built around your workflow |
+| :--- | :--- |
+| **Keep your workspace yours**<br>Repairs run in external detached Git worktrees. No branch switching or stashing in your active directory. | **Use your coding agent**<br>Choose `agy`, `pig` (`pi`), `claude`, `codex`, or a custom command. Configure a fallback engine for errors or quota limits. |
+| **Verify before you trust**<br>Check a clean baseline to filter transient failures. Protected-file and test-tampering checks run around your verification command. | **Choose how fixes arrive**<br>Auto-apply low-risk fixes, open a PR via `gh`, or review a Telegram card with approval, refinement, and undo controls. |
+| **Run one static binary**<br>Embedded SQLite, `CGO_ENABLED=0`, and outbound Telegram polling. No Docker cluster, Redis, or public IP needed for Telegram. | **Keep automation bounded**<br>Cost limits, retry limits, and anti-loop checks contain repeated failures. Direct auto-apply includes post-apply checks and rollback by default. |
 
 ## Quick Start
 
 ### Prerequisites
 
 - Git 2.38 or newer
-- Go 1.26+ (when building from source)
+- Go 1.26.4+ (when building from source; see [go.mod](go.mod))
 - At least one coding agent CLI installed locally (`agy`, `pig`, `claude`, or `codex`)
-- Optional: GitHub CLI (`gh`) when using pull-request mode (`autopilot.pr_mode = true`), and Linux `bwrap` (bubblewrap) for sandboxing engines without a built-in sandbox
+- Optional: authenticated GitHub CLI (`gh`) for pull-request mode (`autopilot.pr_mode = true`); Linux `bwrap` (bubblewrap) for sandboxing `pig` / `pi` in autopilot mode
 
 ### 1. Build and try the local sandbox demo
 
@@ -56,9 +49,10 @@ The demo creates a temporary repository in `/tmp` and makes no changes to your o
 git clone https://github.com/dorokuma/nightwatch.git
 cd nightwatch
 make build
+export PATH="$PWD/bin:$PATH"
 
-./bin/nightwatch demo              # Approval workflow in a temporary repo
-./bin/nightwatch demo --autopilot  # Hands-free fix, verify, and apply walkthrough
+nightwatch demo              # Repair and approval in a temporary repo
+nightwatch demo --autopilot  # Hands-free fix, verify, and apply walkthrough
 ```
 
 ### 2. Initialize a repository
@@ -91,12 +85,18 @@ nightwatch daemon
 
 Switch modes at any time with `nightwatch mode <mode>` or `/mode` in Telegram.
 
-| Mode | Behavior |
-| :--- | :--- |
-| `shadow` | Diagnoses and verifies patches silently in isolated worktrees without notifying or modifying the target branch. |
-| `diagnose` | Runs the coding agent in read-only mode to produce a root-cause report without editing files. |
-| `propose` | Default mode. Verifies a patch and sends a Decision Card to Telegram with buttons to approve, refine, reject, or undo. |
-| `autopilot` | Evaluates change risk, re-verifies on the latest `HEAD`, and lands low-risk fixes automatically via direct apply (with post-apply check and automatic rollback on failure) or via `gh` pull request (`pr_mode = true`). High-risk changes still escalate to Telegram. |
+- **`propose` (default)**: Verify a patch and send a Decision Card for approval, refinement, rejection, or undo.
+- **`autopilot`**: Assess risk, re-verify on the latest `HEAD`, and deliver low-risk fixes automatically. Higher-risk changes still need approval.
+- **`shadow`**: Repair and verify silently in isolated worktrees without notifying or modifying the target branch.
+- **`diagnose`**: Run the agent read-only for a root-cause report without editing files.
+
+Choose a delivery path for verified fixes:
+
+| Auto-apply | Auto-PR | Telegram approval |
+| :--- | :--- | :--- |
+| **Best for** low-risk fixes on branches that allow direct updates. | **Best for** branch-protected repositories and teams reviewing through GitHub. | **Best for** hands-on review before a fix reaches your branch. |
+| **Delivery**: `autopilot` with `pr_mode = false` updates the target branch. Remote push is opt-in via `auto_push`. | **Delivery**: `autopilot` with `pr_mode = true` pushes a fix branch and opens a PR using authenticated `gh`. | **Delivery**: `propose` sends a verified card. Tap Approve to apply; Refine, Reject, and Undo stay available. |
+| **Controls**: Risk and change-size limits, fresh-base verification, and default post-apply checks with rollback. | **Controls**: Risk limits and fresh-base verification before publishing. GitHub rules govern merging; auto-merge is opt-in. | **Controls**: Verification before approval, a numeric user allowlist, and conflict-aware apply. |
 
 ## Commands
 
@@ -163,8 +163,8 @@ See [nightwatch.example.toml](nightwatch.example.toml) for all keys and defaults
 ## Security and Limitations
 
 - **Single-user Telegram allowlist**: Anyone whose numeric Telegram user ID appears in `delivery.telegram.allowed_user_ids` can trigger repairs and approve patches on your machine. If the list is empty, all incoming Telegram commands and button taps are rejected.
-- **Protected control files**: Autonomous runs cannot modify `Makefile`, `GNUmakefile`, `.github/**`, `.gitlab-ci.yml`, `nightwatch.toml`, `.nightwatch/**`, `.pig/**`, `.gemini/**`, `AGENTS.md`, `CLAUDE.md`, `.env*`, or `.gitmodules`.
-- **Sandboxing across platforms**: In `autopilot` mode, write-enabled engines must run inside a sandbox unless you explicitly set `autopilot.allow_unsandboxed_engine = true`. `agy` uses its built-in `--sandbox` flag on Linux and macOS; `pig` and other CLI engines use Linux `bwrap` automatically on Linux and require `allow_unsandboxed_engine = true` on macOS.
+- **Protected control files**: Autonomous runs cannot modify `Makefile`, `GNUmakefile`, `.github/**`, `.gitlab-ci.yml`, `nightwatch.toml`, `.nightwatch/**`, `.pig/**`, `.gemini/**`, `AGENTS.md`, `CLAUDE.md`, `.env*`, or `.gitmodules`. Default protection also covers other build and linter configuration files.
+- **Sandboxing across platforms**: `autopilot` refuses write-enabled engines without a recognized sandbox unless you explicitly set `autopilot.allow_unsandboxed_engine = true`. `agy` and `codex` use native sandbox flags. `pig` / `pi` use Linux `bwrap` when available; on macOS they require the override. `claude` and custom `exec` engines also require the override, even when `bwrap` is installed. Isolation is not permission to run untrusted code on a sensitive host.
 - **Local HTTP status endpoints**: `/v1/status` and `/v1/cards` only accept loopback connections. Do not expose `daemon.listen_addr` directly to the public internet without a reverse proxy.
 - **Branch-protected repositories**: Enable `autopilot.pr_mode = true` (requires `gh` authenticated on the host) instead of direct branch updates when your remote enforces branch protection rules.
 
