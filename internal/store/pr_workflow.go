@@ -23,6 +23,8 @@ var (
 	ErrRepoLockHeld = errors.New("repo exclusive lock is held by another active workflow")
 	// ErrPromptNotActive is returned when consuming a prompt that is not PENDING or has expired.
 	ErrPromptNotActive = errors.New("pending prompt is not active (consumed, superseded, or expired)")
+	// ErrRevMismatch is returned when a CAS operation observes a stale rev or pr_head_sha.
+	ErrRevMismatch = errors.New("pr workflow rev or head sha mismatch")
 )
 
 // PR workflow states (v0.2 Phase 1 durable state machine).
@@ -487,6 +489,18 @@ func (s *Store) UpsertPRWorkflow(wf PRWorkflow, nowMs int64) (PRWorkflow, bool, 
 		merged.LeaseOwner = ""
 		merged.LeaseExpiresAtMs = 0
 		merged.LastHeartbeatAtMs = 0
+		// Head-Drift preemption cancels any stale 24h auto-close and report attachment,
+		// and Evidence/worker context from the old head MUST NOT leak into the new head.
+		merged.TopicCloseDueMs = 0
+		merged.TGReportDocMsgID = 0
+		merged.AuditReportJSON = ""
+		merged.GoGateEvidenceJSON = ""
+		merged.WaiverDecisionJSON = ""
+		merged.ProposedSemver = ""
+		merged.AuditWorktreePath = ""
+		merged.SessionPath = ""
+		merged.MessagesJSON = defaultMessagesJSON
+		merged.GateTier = wf.GateTier
 	} else if !stateLocked && strings.TrimSpace(wf.PRHeadSHA) != "" {
 		merged.PRHeadSHA = wf.PRHeadSHA
 	}
@@ -499,14 +513,20 @@ func (s *Store) UpsertPRWorkflow(wf PRWorkflow, nowMs int64) (PRWorkflow, bool, 
 		     rev = ?, state = ?, fencing_token = ?, failure_reason = ?,
 		     lease_owner = ?, lease_expires_at_ms = ?, last_heartbeat_at_ms = ?,
 		     tg_chat_id = ?, tg_thread_id = ?, tg_decision_msg_id = ?,
-		     tg_progress_msg_id = ?, tg_report_doc_msg_id = ?, updated_at_ms = ?
+		     tg_progress_msg_id = ?, tg_report_doc_msg_id = ?, topic_close_due_ms = ?,
+		     audit_report_json = ?, go_gate_evidence_json = ?, waiver_decision_json = ?, proposed_semver = ?,
+		     audit_worktree_path = ?, session_path = ?, messages_json = ?, gate_tier = ?,
+		     updated_at_ms = ?
 		 WHERE workflow_id = ?`,
 		merged.RemoteRepo, merged.PRTitle, merged.PRAuthor, merged.PRAuthorAssoc, boolToInt(merged.IsExternal),
 		merged.BaseBranch, merged.BaseSHA, merged.HeadBranch, merged.PRHeadSHA, merged.ApprovedHeadSHA,
 		merged.Rev, merged.State, merged.FencingToken, merged.FailureReason,
 		merged.LeaseOwner, merged.LeaseExpiresAtMs, merged.LastHeartbeatAtMs,
 		merged.TGChatID, merged.TGThreadID, merged.TGDecisionMsgID,
-		merged.TGProgressMsgID, merged.TGReportDocMsgID, merged.UpdatedAtMs, existing.WorkflowID,
+		merged.TGProgressMsgID, merged.TGReportDocMsgID, merged.TopicCloseDueMs,
+		merged.AuditReportJSON, merged.GoGateEvidenceJSON, merged.WaiverDecisionJSON, merged.ProposedSemver,
+		merged.AuditWorktreePath, merged.SessionPath, merged.MessagesJSON, merged.GateTier,
+		merged.UpdatedAtMs, existing.WorkflowID,
 	); err != nil {
 		return PRWorkflow{}, false, err
 	}
@@ -539,12 +559,336 @@ func (s *Store) GetPRWorkflowByID(workflowID string) (PRWorkflow, error) {
 	return scanPRWorkflow(s.reader.QueryRow(prWorkflowSelectCols+` WHERE workflow_id = ?`, workflowID))
 }
 
+// ListOpenPRNumbers returns PR numbers for workflows that are still open upstream, so the
+// GitHub PR poller can double-check disappearance via a single PR GET before closing them.
+func (s *Store) ListOpenPRNumbers(repoID string) ([]int, error) {
+	rows, err := s.reader.Query(
+		`SELECT pr_number FROM pr_workflows WHERE repo_id = ? AND state NOT IN (?, ?, ?)`,
+		repoID, PRStateRejected, PRStateClosedUpstream, PRStateCompleted,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []int
+	for rows.Next() {
+		var n int
+		if err := rows.Scan(&n); err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) GetPRWorkflowByRepoPR(repoID string, prNumber int) (PRWorkflow, error) {
 	return scanPRWorkflow(s.reader.QueryRow(prWorkflowSelectCols+` WHERE repo_id = ? AND pr_number = ?`, repoID, prNumber))
 }
 
 func (s *Store) GetPRWorkflowByThread(chatID, threadID int64) (PRWorkflow, error) {
 	return scanPRWorkflow(s.reader.QueryRow(prWorkflowSelectCols+` WHERE tg_chat_id = ? AND tg_thread_id = ? ORDER BY updated_at_ms DESC LIMIT 1`, chatID, threadID))
+}
+
+// GetPRWorkflowBySuffix resolves a workflow by exact workflow_id first, then by exact trailing
+// suffix of workflow_id. Zero matches returns ErrNotFound; >1 matches is an explicit ambiguity error.
+func (s *Store) GetPRWorkflowBySuffix(suffix string) (PRWorkflow, error) {
+	suffix = strings.TrimSpace(suffix)
+	if suffix == "" {
+		return PRWorkflow{}, ErrNotFound
+	}
+	if wf, err := s.GetPRWorkflowByID(suffix); err == nil {
+		return wf, nil
+	} else if !errors.Is(err, ErrNotFound) {
+		return PRWorkflow{}, err
+	}
+	rows, err := s.reader.Query(prWorkflowSelectCols+` WHERE workflow_id LIKE '%' || ?`, suffix)
+	if err != nil {
+		return PRWorkflow{}, err
+	}
+	defer rows.Close()
+	var matches []PRWorkflow
+	for rows.Next() {
+		wf, scanErr := scanPRWorkflow(rows)
+		if scanErr != nil {
+			return PRWorkflow{}, scanErr
+		}
+		if strings.HasSuffix(wf.WorkflowID, suffix) {
+			matches = append(matches, wf)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return PRWorkflow{}, err
+	}
+	if len(matches) == 0 {
+		return PRWorkflow{}, ErrNotFound
+	}
+	if len(matches) > 1 {
+		return PRWorkflow{}, fmt.Errorf("ambiguous pr workflow suffix %q: %d matches (fail-closed)", suffix, len(matches))
+	}
+	return matches[0], nil
+}
+
+// PRWorkflowTGUpdate carries optional Telegram Forum Topic identifiers. Only non-nil fields are written.
+type PRWorkflowTGUpdate struct {
+	TGChatID         *int64
+	TGThreadID       *int64
+	TGProgressMsgID  *int64
+	TGDecisionMsgID  *int64
+	TGReportDocMsgID *int64
+	TopicCloseDueMs  *int64
+}
+
+// UpdatePRWorkflowTG patches only explicitly supplied Telegram identifiers / topic-close deadline.
+func (s *Store) UpdatePRWorkflowTG(wfID string, u PRWorkflowTGUpdate, nowMs int64) error {
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+	var (
+		sets []string
+		args []any
+	)
+	appendField := func(col string, val *int64) {
+		if val != nil {
+			sets = append(sets, col+" = ?")
+			args = append(args, *val)
+		}
+	}
+	appendField("tg_chat_id", u.TGChatID)
+	appendField("tg_thread_id", u.TGThreadID)
+	appendField("tg_progress_msg_id", u.TGProgressMsgID)
+	appendField("tg_decision_msg_id", u.TGDecisionMsgID)
+	appendField("tg_report_doc_msg_id", u.TGReportDocMsgID)
+	appendField("topic_close_due_ms", u.TopicCloseDueMs)
+	if len(sets) == 0 {
+		return nil
+	}
+	sets = append(sets, "updated_at_ms = ?")
+	args = append(args, nowMs, wfID)
+	res, err := s.writer.Exec(`UPDATE pr_workflows SET `+strings.Join(sets, ", ")+` WHERE workflow_id = ?`, args...)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// PRWorkflowAuditPatch carries optional Phase 2 audit artifacts. Only non-nil fields are written.
+type PRWorkflowAuditPatch struct {
+	GateTier           *string
+	AuditWorktreePath  *string
+	GoGateEvidenceJSON *string
+	AuditReportJSON    *string
+	SessionPath        *string
+	MessagesJSON       *string
+	ProposedSemver     *string
+	AddCostUSDMicros   *int64
+}
+
+// UpdatePRWorkflowAuditArtifacts atomically merges audit artifacts under a fencing-token guard.
+// Terminal workflows are locked and AddCostUSDMicros is applied as an increment.
+func (s *Store) UpdatePRWorkflowAuditArtifacts(wfID string, fencingToken int64, patch PRWorkflowAuditPatch, nowMs int64) error {
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+	tx, err := s.writer.BeginTx(context.Background(), nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	cur, err := getPRWorkflowByIDTx(tx, wfID)
+	if err != nil {
+		return err
+	}
+	if cur.FencingToken != fencingToken {
+		return ErrFencingTokenMismatch
+	}
+	if isPRWorkflowFinalState(cur.State) {
+		return ErrPRWorkflowTerminalLocked
+	}
+	var (
+		sets []string
+		args []any
+	)
+	appendStr := func(col string, val *string) {
+		if val != nil {
+			sets = append(sets, col+" = ?")
+			args = append(args, *val)
+		}
+	}
+	appendStr("gate_tier", patch.GateTier)
+	appendStr("audit_worktree_path", patch.AuditWorktreePath)
+	appendStr("go_gate_evidence_json", patch.GoGateEvidenceJSON)
+	appendStr("audit_report_json", patch.AuditReportJSON)
+	appendStr("session_path", patch.SessionPath)
+	appendStr("messages_json", patch.MessagesJSON)
+	appendStr("proposed_semver", patch.ProposedSemver)
+	// Rewriting gate evidence on an awaiting-decision workflow invalidates stale card buttons.
+	if cur.State == PRStateAwaitingTGDecision &&
+		((patch.AuditReportJSON != nil && *patch.AuditReportJSON != cur.AuditReportJSON) ||
+			(patch.GoGateEvidenceJSON != nil && *patch.GoGateEvidenceJSON != cur.GoGateEvidenceJSON)) {
+		sets = append(sets, "rev = rev + 1")
+	}
+	if patch.AddCostUSDMicros != nil && *patch.AddCostUSDMicros != 0 {
+		sets = append(sets, "cost_usd_micros = cost_usd_micros + ?")
+		args = append(args, *patch.AddCostUSDMicros)
+	}
+	sets = append(sets, "updated_at_ms = ?")
+	args = append(args, nowMs, wfID, fencingToken)
+	res, err := tx.Exec(`UPDATE pr_workflows SET `+strings.Join(sets, ", ")+` WHERE workflow_id = ? AND fencing_token = ?`, args...)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrFencingTokenMismatch
+	}
+	return tx.Commit()
+}
+
+// ClaimNextPRWorkflow claims the earliest eligible workflow in one transaction, bumping its fencing token.
+func (s *Store) ClaimNextPRWorkflow(states []string, leaseOwner string, leaseTTL time.Duration, nowMs int64) (PRWorkflow, bool, error) {
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+	if len(states) == 0 {
+		return PRWorkflow{}, false, nil
+	}
+	if leaseTTL <= 0 {
+		leaseTTL = 5 * time.Minute
+	}
+	placeholders := make([]string, len(states))
+	args := make([]any, 0, len(states)+3)
+	for i, st := range states {
+		placeholders[i] = "?"
+		args = append(args, st)
+	}
+	args = append(args, nowMs, leaseOwner, nowMs+leaseTTL.Milliseconds(), nowMs)
+
+	tx, err := s.writer.BeginTx(context.Background(), nil)
+	if err != nil {
+		return PRWorkflow{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var wfID string
+	q := `SELECT workflow_id FROM pr_workflows
+		  WHERE state IN (` + strings.Join(placeholders, ", ") + `)
+		    AND (lease_expires_at_ms = 0 OR lease_expires_at_ms <= ?)
+		  ORDER BY created_at_ms ASC, workflow_id ASC LIMIT 1`
+	if err = tx.QueryRow(q, args[:len(states)+1]...).Scan(&wfID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return PRWorkflow{}, false, nil
+		}
+		return PRWorkflow{}, false, err
+	}
+	if _, err = tx.Exec(
+		`UPDATE pr_workflows
+		 SET fencing_token = fencing_token + 1, lease_owner = ?, lease_expires_at_ms = ?, last_heartbeat_at_ms = ?, updated_at_ms = ?
+		 WHERE workflow_id = ?`,
+		leaseOwner, nowMs+leaseTTL.Milliseconds(), nowMs, nowMs, wfID,
+	); err != nil {
+		return PRWorkflow{}, false, err
+	}
+	wf, err := getPRWorkflowByIDTx(tx, wfID)
+	if err != nil {
+		return PRWorkflow{}, false, err
+	}
+	if err = tx.Commit(); err != nil {
+		return PRWorkflow{}, false, err
+	}
+	return wf, true, nil
+}
+
+// HeartbeatPRWorkflow renews a claimed workflow lease only when the fencing token still matches.
+func (s *Store) HeartbeatPRWorkflow(wfID string, fencingToken int64, leaseTTL time.Duration, nowMs int64) error {
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+	if leaseTTL <= 0 {
+		leaseTTL = 5 * time.Minute
+	}
+	res, err := s.writer.Exec(
+		`UPDATE pr_workflows SET lease_expires_at_ms = ?, last_heartbeat_at_ms = ?, updated_at_ms = ?
+		 WHERE workflow_id = ? AND fencing_token = ?`,
+		nowMs+leaseTTL.Milliseconds(), nowMs, nowMs, wfID, fencingToken,
+	)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrFencingTokenMismatch
+	}
+	return nil
+}
+
+// ListPRWorkflowsDueForTopicClose returns workflows whose Forum Topic 24h auto-close deadline has elapsed.
+func (s *Store) ListPRWorkflowsDueForTopicClose(nowMs int64, limit int) ([]PRWorkflow, error) {
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := s.reader.Query(
+		prWorkflowSelectCols+` WHERE tg_thread_id > 0 AND topic_close_due_ms > 0 AND topic_close_due_ms <= ?
+		  AND state IN ('DEPLOYED','COMPLETED','REJECTED','CLOSED_UPSTREAM')
+		  ORDER BY topic_close_due_ms ASC LIMIT ?`, nowMs, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []PRWorkflow
+	for rows.Next() {
+		wf, scanErr := scanPRWorkflow(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		out = append(out, wf)
+	}
+	return out, rows.Err()
+}
+
+// MarkPRWorkflowTopicClosed clears the topic close deadline so the sweep does not repeat.
+func (s *Store) MarkPRWorkflowTopicClosed(wfID string, nowMs int64) error {
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+	res, err := s.writer.Exec(
+		`UPDATE pr_workflows SET topic_close_due_ms = 0, updated_at_ms = ? WHERE workflow_id = ?`,
+		nowMs, wfID,
+	)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+const pendingPromptSelectCols = `SELECT prompt_id, tg_chat_id, tg_thread_id, tg_user_id, prompt_msg_id, target_kind, target_id,
+	        expected_rev, expected_head_sha, status, expires_at_ms, created_at_ms FROM pending_prompts`
+
+// FindActivePendingPromptByReply finds the newest still-PENDING, non-expired prompt for a chat/user/message reply.
+func (s *Store) FindActivePendingPromptByReply(chatID string, userID, promptMsgID, nowMs int64) (PendingPrompt, error) {
+	return scanPendingPrompt(s.reader.QueryRow(
+		pendingPromptSelectCols+` WHERE tg_chat_id = ? AND tg_user_id = ? AND prompt_msg_id = ?
+		   AND status = ? AND (expires_at_ms = 0 OR expires_at_ms > ?)
+		   ORDER BY created_at_ms DESC, prompt_id DESC LIMIT 1`,
+		chatID, userID, promptMsgID, PRPromptStatusPending, nowMs,
+	))
+}
+
+// FindActivePendingPromptByThread finds the newest still-PENDING, non-expired prompt for a chat/user/thread.
+func (s *Store) FindActivePendingPromptByThread(chatID string, userID, threadID, nowMs int64) (PendingPrompt, error) {
+	return scanPendingPrompt(s.reader.QueryRow(
+		pendingPromptSelectCols+` WHERE tg_chat_id = ? AND tg_user_id = ? AND tg_thread_id = ?
+		   AND status = ? AND (expires_at_ms = 0 OR expires_at_ms > ?)
+		   ORDER BY created_at_ms DESC, prompt_id DESC LIMIT 1`,
+		chatID, userID, threadID, PRPromptStatusPending, nowMs,
+	))
 }
 
 // ListPRWorkflows lists workflows ordered by most recently updated, optionally filtered by state.
@@ -606,6 +950,14 @@ func (s *Store) ListActivePRWorktreeBasenames(repoID string) (map[string]bool, e
 // ApplyPRDecisionCAS applies a deterministic decision transition guarded by BOTH rev and pr_head_sha.
 // A workflow in BLOCKED_PROTECTED_PATH may ONLY transition to REJECTED or CLOSED_UPSTREAM.
 func (s *Store) ApplyPRDecisionCAS(wfID string, expectedRev int, expectedHeadSHA string, nextState string, approvedHeadSHA string, waiverJSON string, proposedSemver string, nowMs int64) (PRWorkflow, error) {
+	return s.ApplyPRDecisionCASWithGuard(wfID, expectedRev, expectedHeadSHA, nextState, approvedHeadSHA, waiverJSON, proposedSemver, nowMs, nil)
+}
+
+// ApplyPRDecisionCASWithGuard re-reads the current PRWorkflow inside the SAME BEGIN IMMEDIATE
+// writer transaction as the CAS update, then runs guard(cur) before any state mutation. This
+// eliminates the TOCTOU window between a caller reading workflow state and applying a decision.
+// A nil guard preserves the exact behavior of ApplyPRDecisionCAS.
+func (s *Store) ApplyPRDecisionCASWithGuard(wfID string, expectedRev int, expectedHeadSHA string, nextState string, approvedHeadSHA string, waiverJSON string, proposedSemver string, nowMs int64, guard func(cur PRWorkflow) error) (PRWorkflow, error) {
 	if nowMs <= 0 {
 		nowMs = time.Now().UnixMilli()
 	}
@@ -626,6 +978,11 @@ func (s *Store) ApplyPRDecisionCAS(wfID string, expectedRev int, expectedHeadSHA
 	if wf.Rev != expectedRev || wf.PRHeadSHA != expectedHeadSHA {
 		return PRWorkflow{}, ErrPRWorkflowCASConflict
 	}
+	if guard != nil {
+		if err := guard(wf); err != nil {
+			return PRWorkflow{}, err
+		}
+	}
 	if wf.State == PRStateBlockedProtected && nextState != PRStateRejected && nextState != PRStateClosedUpstream {
 		return PRWorkflow{}, ErrPRWorkflowProtectedPathLocked
 	}
@@ -640,9 +997,10 @@ func (s *Store) ApplyPRDecisionCAS(wfID string, expectedRev int, expectedHeadSHA
 	if strings.TrimSpace(proposedSemver) != "" {
 		semver = proposedSemver
 	}
-	// Entering any terminal/locked state immediately invalidates all in-flight worker tokens.
+	// Entering any terminal/locked state (including pk -> BLOCKED) immediately invalidates
+	// all in-flight worker tokens.
 	fencingBump := 0
-	if isPRWorkflowTerminalState(nextState) {
+	if isPRWorkflowTerminalState(nextState) || nextState == PRStateBlocked {
 		fencingBump = 1
 	}
 	res, err := tx.Exec(
@@ -695,9 +1053,10 @@ func (s *Store) TransitionPRWorkflowFenced(wfID string, fencingToken int64, next
 	if isPRWorkflowFinalState(cur.State) {
 		return PRWorkflow{}, ErrPRWorkflowTerminalLocked
 	}
-	// Entering any terminal/locked state immediately invalidates all in-flight worker tokens.
+	// Entering any terminal/locked state (including pk -> BLOCKED) immediately invalidates
+	// all in-flight worker tokens.
 	fencingBump := 0
-	if isPRWorkflowTerminalState(nextState) {
+	if isPRWorkflowTerminalState(nextState) || nextState == PRStateBlocked {
 		fencingBump = 1
 	}
 	res, err := tx.Exec(
@@ -1103,6 +1462,8 @@ func (s *Store) UpsertReleaseRecord(rec ReleaseRecord, nowMs int64) (ReleaseReco
 	}
 	return saved, nil
 }
+
+// GetReleaseRecord fetches a release ledger row by ID.
 
 // GetReleaseRecord fetches a release ledger row by ID.
 func (s *Store) GetReleaseRecord(releaseID string) (ReleaseRecord, error) {

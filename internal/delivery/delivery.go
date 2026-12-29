@@ -253,9 +253,10 @@ func BuildChannels(cfg config.Config) []Channel {
 	}
 	if cfg.Delivery.Telegram.Enabled && strings.TrimSpace(cfg.Delivery.Telegram.BotToken) != "" && strings.TrimSpace(cfg.Delivery.Telegram.ChatID) != "" {
 		tg := &TelegramChannel{
-			BotToken:   strings.TrimSpace(cfg.Delivery.Telegram.BotToken),
-			ChatID:     cfg.Delivery.Telegram.ChatID,
-			APIBaseURL: cfg.Delivery.Telegram.APIBaseURL,
+			BotToken:         strings.TrimSpace(cfg.Delivery.Telegram.BotToken),
+			ChatID:           cfg.Delivery.Telegram.ChatID,
+			APIBaseURL:       cfg.Delivery.Telegram.APIBaseURL,
+			MaxMsgsPerMinute: cfg.Delivery.Telegram.MaxMsgsPerMinute,
 		}
 		if len(cfg.Network.ProxyFallbackChain) > 0 {
 			tg.Client = netutil.NewHTTPClient(cfg.Network.ProxyConfig(), 12*time.Second)

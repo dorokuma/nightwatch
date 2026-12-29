@@ -66,6 +66,57 @@ type CredentialsConfig struct {
 	EnforceTokenSeparation bool   `toml:"enforce_token_separation"`
 }
 
+// ResolveSecretEnv resolves the trimmed value of an environment variable named by envName.
+// envName itself is trimmed first so whitespace around an env name never silently breaks lookup.
+func ResolveSecretEnv(envName string) string {
+	return strings.TrimSpace(os.Getenv(strings.TrimSpace(envName)))
+}
+
+// ResolveGitHubReadToken resolves the read-only PAT for PR polling (per-repo override first,
+// global github_read_token_env fallback). It NEVER falls back to the write token.
+func (c Config) ResolveGitHubReadToken(repo RepoTargetConfig) string {
+	if tok := ResolveSecretEnv(repo.PRPoll.TokenEnv); tok != "" {
+		return tok
+	}
+	return ResolveSecretEnv(c.Credentials.GitHubReadTokenEnv)
+}
+
+// ResolveGitHubWriteToken resolves the write PAT used exclusively by release/deploy operations.
+func (c Config) ResolveGitHubWriteToken() string {
+	return ResolveSecretEnv(c.Credentials.GitHubWriteTokenEnv)
+}
+
+// CollectSecretValues gathers all explicit secret values from config plus resolved PAT env values
+// for daemon log/evidence scrubbing. Values are trimmed, non-empty, and de-duplicated.
+func (c Config) CollectSecretValues() []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(v string) {
+		v = strings.TrimSpace(v)
+		if v == "" || seen[v] {
+			return
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	add(c.Daemon.WebhookSecret)
+	add(c.Daemon.GitHubWebhookSecret)
+	add(c.Daemon.SentryClientSecret)
+	add(c.Daemon.GitLabWebhookToken)
+	add(c.Delivery.Webhook.Secret)
+	add(c.Delivery.Telegram.BotToken)
+	add(c.Watchers.GitHubActions.Token)
+	add(ResolveSecretEnv(c.Credentials.GitHubReadTokenEnv))
+	add(ResolveSecretEnv(c.Credentials.GitHubWriteTokenEnv))
+	for _, repo := range c.Repos {
+		if repo.Watchers != nil {
+			add(repo.Watchers.GitHubActions.Token)
+		}
+		add(ResolveSecretEnv(repo.PRPoll.TokenEnv))
+	}
+	return out
+}
+
 // SandboxConfig configures the non-root hardened bwrap sandbox used by Phase 2 evidence planes.
 type SandboxConfig struct {
 	Driver         string   `toml:"driver"`
@@ -897,6 +948,53 @@ func (c *Config) NormalizeAndValidate() error {
 	}
 	if c.Sandbox.TmpfsSizeMB <= 0 {
 		c.Sandbox.TmpfsSizeMB = 512
+	}
+
+	// v0.2 Phase 2A per-repo PR polling & audit defaults / Fail-Closed validation.
+	for i := range c.Repos {
+		repo := &c.Repos[i]
+		if repo.PRPoll.IntervalSec <= 0 {
+			repo.PRPoll.IntervalSec = 60
+		}
+		if strings.TrimSpace(repo.PRPoll.APIBaseURL) == "" {
+			repo.PRPoll.APIBaseURL = "https://api.github.com"
+		}
+		if strings.TrimSpace(repo.PRPoll.TokenEnv) == "" {
+			repo.PRPoll.TokenEnv = c.Credentials.GitHubReadTokenEnv
+		}
+		if repo.PRPoll.Enabled && repo.IsEnabled() {
+			if repo.PRPoll.IntervalSec < 5 {
+				return fmt.Errorf("repos[%d]: pr_poll.interval_sec must be >= 5 when enabled (got %d)", i, repo.PRPoll.IntervalSec)
+			}
+			if strings.TrimSpace(repo.RemoteRepo) == "" {
+				return fmt.Errorf("repos[%d]: pr_poll.enabled=true requires a non-empty remote_repo (fail-closed)", i)
+			}
+			if c.Delivery.Telegram.Enabled && !c.Delivery.Telegram.ForumTopicsEnabled {
+				return fmt.Errorf("repos[%d]: pr_poll.enabled=true with delivery.telegram.enabled=true requires delivery.telegram.forum_topics_enabled=true (fail-closed)", i)
+			}
+		}
+
+		tier := strings.ToUpper(strings.TrimSpace(repo.Audit.GateTier))
+		if tier == "" {
+			tier = "AUTO"
+		}
+		switch tier {
+		case "AUTO", "A", "B", "C":
+		default:
+			return fmt.Errorf("repos[%d]: audit.gate_tier %q must be one of: auto, A, B, C", i, repo.Audit.GateTier)
+		}
+		if tier == "AUTO" {
+			tier = "auto"
+		}
+		repo.Audit.GateTier = tier
+		if repo.Audit.MaxChangedFiles <= 0 {
+			repo.Audit.MaxChangedFiles = 80
+		}
+		if repo.Audit.MaxChangedLines <= 0 {
+			repo.Audit.MaxChangedLines = 2500
+		}
+		// Monotonic safety: per-repo audit protected paths are additive only.
+		repo.Audit.ProtectedPaths = unionUniquePaths(DefaultProtectedPaths(), c.Gate.ProtectedPaths, repo.Audit.ProtectedPaths)
 	}
 
 	if err := c.validateRepoAdmissions(); err != nil {

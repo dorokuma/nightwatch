@@ -42,6 +42,17 @@ type TelegramBotCallbacks interface {
 	CancelRunFromTelegram(ctx context.Context, runSuffix, actor string) error
 }
 
+// TelegramPRBotCallbacks is an OPTIONAL Phase 2A extension seam. Existing v0.1
+// TelegramBotCallbacks implementations remain 100% compatible.
+type TelegramPRBotCallbacks interface {
+	PRDecisionFromTelegram(ctx context.Context, action, wfSuffix string, rev int, actor string) (string, error)
+	PRListFromTelegram(ctx context.Context, chatID string, threadID int64, actor string) (string, error)
+	PRTextFromTelegram(ctx context.Context, chatID string, threadID int64, userID int64, actor, text string, replyToMsgID int64) (string, error)
+	// HasPRContextInThread reports whether a Forum Topic owns a PR workflow or an active
+	// refinement prompt for this user, so non-PR topics can fall through to v0.1 behavior.
+	HasPRContextInThread(chatID string, threadID int64, userID int64, replyToMsgID int64) bool
+}
+
 type pendingRefineTarget struct {
 	CardSuffix string
 	Rev        int
@@ -58,12 +69,38 @@ type TelegramPoller struct {
 	Client         *http.Client
 	Channel        *TelegramChannel
 	Callbacks      TelegramBotCallbacks
+	PRCallbacks    TelegramPRBotCallbacks
 	OnDecision     TelegramDecisionHandler
 	LoadOffset     func() int64
 	SaveOffset     func(offset int64)
+	SleepFn        func(context.Context, time.Duration) error // injectable for 429 backoff tests
 
 	mu            sync.Mutex
 	pendingRefine map[string]pendingRefineTarget // key: "<chatID>:<userID>"
+}
+
+func (p *TelegramPoller) prCallbacks() TelegramPRBotCallbacks {
+	if p.PRCallbacks != nil {
+		return p.PRCallbacks
+	}
+	if cb, ok := p.Callbacks.(TelegramPRBotCallbacks); ok {
+		return cb
+	}
+	return nil
+}
+
+func (p *TelegramPoller) sleep(ctx context.Context, d time.Duration) error {
+	if p.SleepFn != nil {
+		return p.SleepFn(ctx, d)
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func (p *TelegramPoller) channel() *TelegramChannel {
@@ -109,6 +146,13 @@ func (p *TelegramPoller) Run(ctx context.Context) error {
 	}
 }
 
+type telegramChat struct {
+	ID      int64  `json:"id"`
+	Type    string `json:"type"`
+	IsForum bool   `json:"is_forum"`
+	Title   string `json:"title"`
+}
+
 type telegramUpdate struct {
 	UpdateID      int64 `json:"update_id"`
 	CallbackQuery *struct {
@@ -119,20 +163,20 @@ type telegramUpdate struct {
 			Username string `json:"username"`
 		} `json:"from"`
 		Message *struct {
-			MessageID int64  `json:"message_id"`
-			Text      string `json:"text"`
-			Chat      struct {
-				ID int64 `json:"id"`
-			} `json:"chat"`
+			MessageID       int64        `json:"message_id"`
+			MessageThreadID int64        `json:"message_thread_id"`
+			IsTopicMessage  bool         `json:"is_topic_message"`
+			Text            string       `json:"text"`
+			Chat            telegramChat `json:"chat"`
 		} `json:"message"`
 	} `json:"callback_query"`
 	Message *struct {
-		MessageID int64  `json:"message_id"`
-		Text      string `json:"text"`
-		Chat      struct {
-			ID int64 `json:"id"`
-		} `json:"chat"`
-		From struct {
+		MessageID       int64        `json:"message_id"`
+		MessageThreadID int64        `json:"message_thread_id"`
+		IsTopicMessage  bool         `json:"is_topic_message"`
+		Text            string       `json:"text"`
+		Chat            telegramChat `json:"chat"`
+		From            struct {
 			ID       int64  `json:"id"`
 			Username string `json:"username"`
 		} `json:"from"`
@@ -166,8 +210,24 @@ func (p *TelegramPoller) PollOnce(ctx context.Context, offset int64) (int64, err
 	if err != nil {
 		return offset, err
 	}
-	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	_ = resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests {
+		wait, ok := parseRetryAfterHeader(resp.Header.Get("Retry-After"))
+		if !ok {
+			wait, ok = retryAfterFromBody(body)
+		}
+		if !ok {
+			wait = 2 * time.Second
+		}
+		if wait > 30*time.Second {
+			wait = 30 * time.Second
+		}
+		if err := p.sleep(ctx, wait); err != nil {
+			return offset, err
+		}
+		return offset, nil
+	}
 	if resp.StatusCode != http.StatusOK {
 		return offset, fmt.Errorf("telegram getUpdates HTTP %d", resp.StatusCode)
 	}
@@ -214,6 +274,20 @@ func (p *TelegramPoller) handleCallbackUpdate(ctx context.Context, upd telegramU
 		chatID = fmt.Sprintf("%d", cq.Message.Chat.ID)
 		msgID = cq.Message.MessageID
 		origText = cq.Message.Text
+	}
+
+	// Phase 2A PR decision callbacks (pa/pw/pb/pm/pr/px/pk/pd).
+	switch act {
+	case "pa", "pw", "pb", "pm", "pr", "px", "pk", "pd":
+		if prCB := p.prCallbacks(); prCB != nil {
+			summary, prErr := prCB.PRDecisionFromTelegram(ctx, act, target, rev, actor)
+			if prErr != nil {
+				_ = ch.AnswerCallback(ctx, cq.ID, "PR action failed: "+prErr.Error())
+				return
+			}
+			_ = ch.AnswerCallback(ctx, cq.ID, summary)
+			return
+		}
 	}
 
 	// Fallback path for lightweight unit tests using OnDecision
@@ -348,7 +422,7 @@ func (p *TelegramPoller) handleCallbackUpdate(ctx context.Context, upd telegramU
 }
 
 func (p *TelegramPoller) handleMessageUpdate(ctx context.Context, upd telegramUpdate) {
-	if p.Callbacks == nil {
+	if p.Callbacks == nil && p.prCallbacks() == nil {
 		return
 	}
 	msg := upd.Message
@@ -361,6 +435,62 @@ func (p *TelegramPoller) handleMessageUpdate(ctx context.Context, upd telegramUp
 
 	text := strings.TrimSpace(msg.Text)
 	actor := fmt.Sprintf("telegram:%d", msg.From.ID)
+	threadID := msg.MessageThreadID
+	prCB := p.prCallbacks()
+
+	// /prs is topic-agnostic: in both General (threadID == 0) and Forum topics
+	// (threadID > 0, including General with no pr_workflows row), answer directly via
+	// PRListFromTelegram in the current thread without requiring a thread->PR mapping.
+	if prCB != nil && strings.HasPrefix(text, "/prs") {
+		fields := strings.Fields(text)
+		cmd := ""
+		if len(fields) > 0 {
+			cmd = strings.ToLower(fields[0])
+			if at := strings.IndexByte(cmd, '@'); at > 0 {
+				cmd = cmd[:at]
+			}
+		}
+		if cmd == "/prs" {
+			summary, err := prCB.PRListFromTelegram(ctx, chatID, threadID, actor)
+			if err != nil {
+				_, _ = ch.SendHTMLInThread(ctx, chatID, threadID, "❌ "+html.EscapeString(err.Error()), nil, true)
+				return
+			}
+			_, _ = ch.SendHTMLInThread(ctx, chatID, threadID, summary, nil, true)
+			return
+		}
+	}
+
+	// Phase 2A PR Topic commands and free-text routing (isolated from v0.1 decision cards).
+	// All PR-topic replies MUST stay in message_thread_id.
+	if prCB != nil && threadID > 0 {
+		fields := strings.Fields(text)
+		cmd := ""
+		if len(fields) > 0 {
+			cmd = strings.ToLower(fields[0])
+			if at := strings.IndexByte(cmd, '@'); at > 0 {
+				cmd = cmd[:at]
+			}
+		}
+		var replyToID int64
+		if msg.ReplyToMessage != nil {
+			replyToID = msg.ReplyToMessage.MessageID
+		}
+		// Only PR topics (existing pr_workflows row or active pending_prompts for this user)
+		// consume /approve, /reject, /bump and free text. Other topics fall through to v0.1.
+		if (cmd == "/approve" || cmd == "/reject" || cmd == "/bump" || !strings.HasPrefix(text, "/")) &&
+			prCB.HasPRContextInThread(chatID, threadID, msg.From.ID, replyToID) {
+			summary, err := prCB.PRTextFromTelegram(ctx, chatID, threadID, msg.From.ID, actor, text, replyToID)
+			if err != nil {
+				_, _ = ch.SendHTMLInThread(ctx, chatID, threadID, "❌ "+html.EscapeString(err.Error()), nil, true)
+				return
+			}
+			if summary != "" {
+				_, _ = ch.SendHTMLInThread(ctx, chatID, threadID, summary, nil, true)
+			}
+			return
+		}
+	}
 
 	// 1. Check if this non-command message is a conversational ForceReply to a pending Refine prompt!
 	if !strings.HasPrefix(text, "/") {

@@ -1,0 +1,714 @@
+package delivery_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/dorokuma/nightwatch/internal/delivery"
+	"github.com/dorokuma/nightwatch/internal/store"
+)
+
+func collectCallbacks(markup map[string]any) []string {
+	if markup == nil {
+		return nil
+	}
+	kb, _ := markup["inline_keyboard"].([][]delivery.TelegramInlineButton)
+	var acts []string
+	for _, row := range kb {
+		for _, btn := range row {
+			act, _, _, err := delivery.ParseCompactCallback(btn.CallbackData)
+			if err == nil {
+				acts = append(acts, act)
+			}
+		}
+	}
+	return acts
+}
+
+func hasAction(acts []string, want string) bool {
+	for _, a := range acts {
+		if a == want {
+			return true
+		}
+	}
+	return false
+}
+
+func TestFormatPRDecisionCardHTML_HardButtonGatesAndEscaping(t *testing.T) {
+	base := delivery.PRCardInput{
+		WorkflowID:        "prw_1234567890abcdef",
+		Rev:               3,
+		RepoName:          "alpha",
+		PRNumber:          42,
+		PRTitle:           "<script>alert('xss')</script> & unsafe",
+		PRAuthor:          "<img src=x>",
+		HeadSHA:           "deadbeefcafebabe",
+		GateTier:          "A",
+		State:             store.PRStateAwaitingTGDecision,
+		ProposedSemver:    "1.2.3",
+		CostUSDMicros:     250_000,
+		GoEvidenceSummary: "make check PASS",
+	}
+	// Clean: pa/pm/pb/pr/px
+	text, markup := delivery.FormatPRDecisionCardHTML(base)
+	if len([]rune(text)) > 4096 {
+		t.Fatalf("HTML exceeded 4096 runes: %d", len([]rune(text)))
+	}
+	if strings.Contains(text, "<script>") || strings.Contains(text, "<img src=x>") {
+		t.Fatalf("untrusted PR text was not HTML-escaped: %s", text)
+	}
+	acts := collectCallbacks(markup)
+	for _, want := range []string{"pa", "pm", "pb", "pr", "px"} {
+		if !hasAction(acts, want) {
+			t.Fatalf("clean card missing %s: %v", want, acts)
+		}
+	}
+	// BLOCKED_PROTECTED_PATH: ONLY px, regardless of other fields.
+	blocked := base
+	blocked.State = store.PRStateBlockedProtected
+	blocked.ProtectedPathsHit = []string{"Makefile"}
+	_, markup = delivery.FormatPRDecisionCardHTML(blocked)
+	acts = collectCallbacks(markup)
+	if len(acts) != 1 || acts[0] != "px" {
+		t.Fatalf("BLOCKED_PROTECTED_PATH must render ONLY px, got %v", acts)
+	}
+	// MustFix: no pa/pw/pm/pb, only pr + px.
+	mustFix := base
+	mustFix.MustFix = []string{"critical panic in auth"}
+	_, markup = delivery.FormatPRDecisionCardHTML(mustFix)
+	acts = collectCallbacks(markup)
+	if len(acts) != 2 || !hasAction(acts, "pr") || !hasAction(acts, "px") {
+		t.Fatalf("MustFix card must render ONLY pr/px, got %v", acts)
+	}
+	// Waiver lists: NEVER pa; pw/pm/pb/pr/px and NB1/SF1/C1 printed.
+	waiver := base
+	waiver.NonBugfix = []string{"refactor helper"}
+	waiver.ShouldFix = []string{"add doc"}
+	waiver.ConsiderInbox = []string{"rename var"}
+	text, markup = delivery.FormatPRDecisionCardHTML(waiver)
+	acts = collectCallbacks(markup)
+	if hasAction(acts, "pa") {
+		t.Fatalf("waiver card MUST NOT render pa: %v", acts)
+	}
+	for _, want := range []string{"pw", "pm", "pb", "pr", "px", "NB1", "SF1", "C1"} {
+		if want == "NB1" || want == "SF1" || want == "C1" {
+			if !strings.Contains(text, want) {
+				t.Fatalf("waiver checklist missing %s in body", want)
+			}
+		} else if !hasAction(acts, want) {
+			t.Fatalf("waiver card missing %s: %v", want, acts)
+		}
+	}
+	// Oversized untrusted text truncated below 4096 runes.
+	long := base
+	long.PRTitle = strings.Repeat("很", 6000)
+	text, _ = delivery.FormatPRDecisionCardHTML(long)
+	if len([]rune(text)) > 4096 {
+		t.Fatalf("oversized card not safely truncated: %d runes", len([]rune(text)))
+	}
+	// Terminal / queued-execution states must render ZERO clickable buttons.
+	for _, state := range []string{
+		store.PRStateRejected, store.PRStateClosedUpstream, store.PRStateCompleted,
+		store.PRStateFailed, store.PRStateApprovedQueued, store.PRStateMerging,
+		store.PRStateReleasing, store.PRStateDeploying,
+	} {
+		locked := base
+		locked.State = state
+		_, markup = delivery.FormatPRDecisionCardHTML(locked)
+		if markup != nil {
+			t.Fatalf("state %s must render nil keyboard, got %v", state, markup)
+		}
+	}
+	// DEPLOYED renders ONLY Emergency Rollback (pd).
+	deployed := base
+	deployed.State = store.PRStateDeployed
+	_, markup = delivery.FormatPRDecisionCardHTML(deployed)
+	acts = collectCallbacks(markup)
+	if len(acts) != 1 || acts[0] != "pd" {
+		t.Fatalf("DEPLOYED must render only pd, got %v", acts)
+	}
+	// Waiver pm label explicitly accepts the listed items.
+	_, markup = delivery.FormatPRDecisionCardHTML(waiver)
+	kb, _ := markup["inline_keyboard"].([][]delivery.TelegramInlineButton)
+	foundAcceptMerge := false
+	for _, btn := range kb[0] {
+		if btn.Text == "✅ Accept Listed & Merge Only" {
+			foundAcceptMerge = true
+		}
+	}
+	if !foundAcceptMerge {
+		t.Fatalf("waiver pm button must read '✅ Accept Listed & Merge Only', got %+v", kb[0])
+	}
+}
+
+func TestPRIntentClassifier_IsolatedInputAndConfirmationOnly(t *testing.T) {
+	// Compile-time proof: input carries only allowed control-plane fields.
+	in := delivery.PRClassifierInput{
+		UserText: "Approve and release this PR", WorkflowRev: 2, ProposedSemver: "1.2.3",
+		HasMustFix: false, HasListedWaivers: false, IsBlockedProtected: false,
+		State: store.PRStateAwaitingTGDecision,
+	}
+	cl := delivery.RulePRIntentClassifier{}
+	if got := cl.Classify(in); got != delivery.PRIntentApproveRelease {
+		t.Fatalf("expected APPROVE_RELEASE, got %q", got)
+	}
+	if got := cl.Classify(delivery.PRClassifierInput{UserText: "只合并"}); got != delivery.PRIntentMergeOnly {
+		t.Fatalf("expected MERGE_ONLY, got %q", got)
+	}
+	if got := cl.Classify(delivery.PRClassifierInput{UserText: "切 minor 版本"}); got != delivery.PRIntent("BUMP:minor") {
+		t.Fatalf("expected BUMP:minor, got %q", got)
+	}
+	if got := cl.Classify(delivery.PRClassifierInput{UserText: "拒绝这个 PR"}); got != delivery.PRIntentReject {
+		t.Fatalf("expected REJECT, got %q", got)
+	}
+	if got := cl.Classify(delivery.PRClassifierInput{UserText: "请返修一下"}); got != delivery.PRIntentRefine {
+		t.Fatalf("expected REFINE, got %q", got)
+	}
+	text, markup := delivery.BuildConfirmApproveButton("prw_abcdef1234567890", 7, "1.2.3", false, false)
+	if !strings.Contains(text, "Confirm") {
+		t.Fatalf("expected confirmation prompt, got %q", text)
+	}
+	acts := collectCallbacks(markup)
+	if len(acts) != 1 || acts[0] != "pa" {
+		t.Fatalf("confirm button must carry pa callback only, got %v", acts)
+	}
+	_, markup = delivery.BuildConfirmApproveButton("prw_abcdef1234567890", 7, "1.2.3", true, false)
+	if acts := collectCallbacks(markup); len(acts) != 1 || acts[0] != "pw" {
+		t.Fatalf("waiver confirm button must carry pw, got %v", acts)
+	}
+	_, markup = delivery.BuildConfirmApproveButton("prw_abcdef1234567890", 7, "1.2.3", false, true)
+	if acts := collectCallbacks(markup); len(acts) != 1 || acts[0] != "pm" {
+		t.Fatalf("merge-only confirm button must carry pm, got %v", acts)
+	}
+	_, markup = delivery.BuildConfirmApproveButton("prw_abcdef1234567890", 7, "1.2.3", true, true)
+	if acts := collectCallbacks(markup); len(acts) != 1 || acts[0] != "pm" {
+		t.Fatalf("waiver merge-only confirm button must carry pm, got %v", acts)
+	}
+	if kb, _ := markup["inline_keyboard"].([][]delivery.TelegramInlineButton); len(kb) != 1 || len(kb[0]) != 1 ||
+		kb[0][0].Text != "✅ Confirm Accept Listed & Merge Only" {
+		t.Fatalf("waiver merge-only confirm label mismatch: %+v", markup)
+	}
+	text, markup = delivery.BuildConfirmRejectButton("prw_abcdef1234567890", 7)
+	if !strings.Contains(text, "Confirm") {
+		t.Fatalf("expected reject confirmation prompt, got %q", text)
+	}
+	if acts := collectCallbacks(markup); len(acts) != 1 || acts[0] != "px" {
+		t.Fatalf("confirm reject button must carry px only, got %v", acts)
+	}
+	if kb, _ := markup["inline_keyboard"].([][]delivery.TelegramInlineButton); kb[0][0].Text != "❌ Confirm Reject PR" {
+		t.Fatalf("confirm reject label mismatch: %+v", markup)
+	}
+}
+
+func TestPRCardWhitelistStatesAndBoundedHTMLIntegrity(t *testing.T) {
+	base := delivery.PRCardInput{
+		WorkflowID: "prw_1234567890abcdef", Rev: 3, RepoName: "alpha", PRNumber: 42,
+		PRTitle: "audit", PRAuthor: "alice", HeadSHA: "deadbeefcafebabe",
+		GateTier: "A", State: store.PRStateAwaitingTGDecision, ProposedSemver: "1.2.3",
+	}
+	// Non-decision states (including future states) MUST NOT render any approval button.
+	for _, state := range []string{
+		store.PRStateDiscovered, store.PRStateAwaitingTGAnswer, store.PRStatePreparingWorktree,
+		store.PRStatePreGateCheck, store.PRStateAuditing, store.PRStateRefining,
+		store.PRStateApprovedQueued, store.PRStateMerging, store.PRStateReleasing,
+		store.PRStateDeploying, store.PRStateBlocked, store.PRStateBlockedProtected,
+	} {
+		in := base
+		in.State = state
+		_, markup := delivery.FormatPRDecisionCardHTML(in)
+		acts := collectCallbacks(markup)
+		for _, forbidden := range []string{"pa", "pw", "pm", "pb", "pr"} {
+			if hasAction(acts, forbidden) {
+				t.Fatalf("state %s must not render %s, got %v", state, forbidden, acts)
+			}
+		}
+	}
+	// Active audit states render ONLY pk.
+	for _, state := range []string{
+		store.PRStatePreparingWorktree, store.PRStatePreGateCheck, store.PRStateAuditing, store.PRStateRefining,
+	} {
+		in := base
+		in.State = state
+		_, markup := delivery.FormatPRDecisionCardHTML(in)
+		if acts := collectCallbacks(markup); len(acts) != 1 || acts[0] != "pk" {
+			t.Fatalf("state %s must render only pk, got %v", state, acts)
+		}
+	}
+	// ParseError / ProtectedPathsHit on AWAITING_TG_DECISION renders ONLY px.
+	for _, mod := range []func(*delivery.PRCardInput){
+		func(c *delivery.PRCardInput) { c.ParseError = true },
+		func(c *delivery.PRCardInput) { c.ProtectedPathsHit = []string{"Makefile"} },
+	} {
+		in := base
+		mod(&in)
+		_, markup := delivery.FormatPRDecisionCardHTML(in)
+		if acts := collectCallbacks(markup); len(acts) != 1 || acts[0] != "px" {
+			t.Fatalf("fail-closed card must render only px, got %v", acts)
+		}
+	}
+	// Four oversized checklist groups with HTML-special characters must be bounded <=3700 runes
+	// and never contain truncated tags/entities.
+	big := base
+	big.ParseError = true
+	big.PRTitle = strings.Repeat("<title>&", 80)
+	item := strings.Repeat("a&b<code>", 60)
+	big.MustFix = make([]string, 12)
+	big.NonBugfix = make([]string, 12)
+	big.ShouldFix = make([]string, 12)
+	big.ConsiderInbox = make([]string, 12)
+	for i := range big.MustFix {
+		big.MustFix[i] = item + string(rune('A'+i))
+		big.NonBugfix[i] = item + string(rune('A'+i))
+		big.ShouldFix[i] = item + string(rune('A'+i))
+		big.ConsiderInbox[i] = item + string(rune('A'+i))
+	}
+	text, _ := delivery.FormatPRDecisionCardHTML(big)
+	if n := len([]rune(text)); n > 3700 {
+		t.Fatalf("card exceeded 3700 runes: %d", n)
+	}
+	if !strings.Contains(text, "… [truncated; full details in .md attachment]") {
+		t.Fatalf("oversized card must carry complete truncation note, got %d runes: %q", len([]rune(text)), text)
+	}
+	if strings.Count(text, "<") != strings.Count(text, ">") ||
+		strings.Contains(text, "&amp") && !strings.Contains(text, ";") {
+		t.Fatalf("card contains unbalanced HTML tags or a broken entity")
+	}
+	// Verify every '<' starts a complete, known closing tag and no '&' lacks its semicolon.
+	for i, r := range text {
+		if r == '&' {
+			end := strings.IndexByte(text[i:], ';')
+			if end < 0 || end > 10 {
+				t.Fatalf("incomplete HTML entity near %q", text[i:i+10])
+			}
+		}
+	}
+	if strings.Count(text, "<b>") != strings.Count(text, "</b>") ||
+		strings.Count(text, "<code>") != strings.Count(text, "</code>") {
+		t.Fatalf("unbalanced HTML tags: b=%d/%d code=%d/%d",
+			strings.Count(text, "<b>"), strings.Count(text, "</b>"),
+			strings.Count(text, "<code>"), strings.Count(text, "</code>"))
+	}
+	if strings.Contains(text, "<script>") || strings.Contains(text, "<title>") {
+		t.Fatalf("unescaped untrusted HTML leaked into card")
+	}
+}
+
+func TestPRIntentClassifier_QuestionPriorityAndWordBoundaries(t *testing.T) {
+	cl := delivery.RulePRIntentClassifier{}
+	cases := []struct {
+		text string
+		want delivery.PRIntent
+	}{
+		{"is this a major problem?", delivery.PRIntentAsk},
+		{"怎么看?", delivery.PRIntentAsk},
+		{"why is the patch failing?", delivery.PRIntentAsk},
+		{"unchanged behavior please", delivery.PRIntentUnknown},
+		{"why was this changed?", delivery.PRIntentAsk},
+		{"bump major", delivery.PRIntent("BUMP:major")},
+		{"major version", delivery.PRIntent("BUMP:major")},
+		{"大版本", delivery.PRIntent("BUMP:major")},
+		{"切 minor 版本", delivery.PRIntent("BUMP:minor")},
+		{"skip_release", delivery.PRIntent("BUMP:skip_release")},
+		{"不发版", delivery.PRIntent("BUMP:skip_release")},
+		{"please change the timeout", delivery.PRIntentRefine},
+	}
+	for _, tc := range cases {
+		if got := cl.Classify(delivery.PRClassifierInput{UserText: tc.text}); got != tc.want {
+			t.Errorf("Classify(%q) = %q, want %q", tc.text, got, tc.want)
+		}
+	}
+}
+
+func TestPRIntentClassifier_NoLivelockAndChineseQuestionPriority(t *testing.T) {
+	cl := delivery.RulePRIntentClassifier{}
+	// Finite-step returns for inputs that previously livelocked containsWholeWord.
+	for _, text := range []string{
+		"the patching needs a patch",
+		"xmajor major",
+		"this is majorly a major release",
+	} {
+		_ = cl.Classify(delivery.PRClassifierInput{UserText: text})
+	}
+	// Questions containing unanchored Chinese verbs or 'bump ' must be strictly ASK.
+	for _, text := range []string{"这个 patch 需要批准吗?", "should I bump major?"} {
+		if got := cl.Classify(delivery.PRClassifierInput{UserText: text}); got != delivery.PRIntentAsk {
+			t.Errorf("Classify(%q) = %q, want PRIntentAsk", text, got)
+		}
+	}
+}
+
+func TestTelegramChannel_ForumAPI429BackoffRateLimitAndSendDocument(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		calls          []string
+		retryAfter     = 1
+		sleepDurations []time.Duration
+		lastFormFile   string
+		lastFormBody   string
+		lastThread     string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method := strings.TrimPrefix(r.URL.Path, "/botTEST/")
+		mu.Lock()
+		calls = append(calls, method)
+		mu.Unlock()
+		if method == "sendMessage" && retryAfter > 0 {
+			retryAfter--
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"ok":false,"parameters":{"retry_after":0.001}}`))
+			return
+		}
+		if method == "sendMessage" {
+			body, _ := io.ReadAll(r.Body)
+			var payload map[string]any
+			_ = json.Unmarshal(body, &payload)
+			mu.Lock()
+			lastThread = ""
+			if v, ok := payload["message_thread_id"]; ok {
+				lastThread = jsonNumberString(v)
+			}
+			mu.Unlock()
+		}
+		if method == "createForumTopic" {
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"message_thread_id":777}}`))
+			return
+		}
+		if method == "sendDocument" {
+			_ = r.ParseMultipartForm(1 << 20)
+			f, hdr, err := r.FormFile("document")
+			if err == nil {
+				b, _ := io.ReadAll(f)
+				_ = f.Close()
+				mu.Lock()
+				lastFormFile = hdr.Filename
+				lastFormBody = string(b)
+				lastThread = r.FormValue("message_thread_id")
+				mu.Unlock()
+			}
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":91}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":1}}`))
+	}))
+	defer srv.Close()
+
+	ch := &delivery.TelegramChannel{
+		BotToken:   "TEST",
+		APIBaseURL: srv.URL,
+		SleepFn: func(_ context.Context, d time.Duration) error {
+			mu.Lock()
+			sleepDurations = append(sleepDurations, d)
+			mu.Unlock()
+			return nil
+		},
+	}
+	tid, err := ch.CreateForumTopic(context.Background(), "-100", strings.Repeat("标", 140))
+	if err != nil || tid != 777 {
+		t.Fatalf("CreateForumTopic got tid=%d err=%v", tid, err)
+	}
+	msgID, err := ch.SendHTMLInThread(context.Background(), "-100", 777, "<b>hi</b>", nil, true)
+	if err != nil || msgID != 1 {
+		t.Fatalf("SendHTMLInThread got msgID=%d err=%v", msgID, err)
+	}
+	mu.Lock()
+	if lastThread != "777" {
+		t.Fatalf("expected message_thread_id=777, got %q", lastThread)
+	}
+	mu.Unlock()
+	if err := ch.EditForumTopic(context.Background(), "-100", 777, "renamed"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ch.CloseForumTopic(context.Background(), "-100", 777); err != nil {
+		t.Fatal(err)
+	}
+	if err := ch.ReopenForumTopic(context.Background(), "-100", 777); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ch.SendDocumentInThread(context.Background(), "-100", 777, "pr-42-audit.md", []byte("# Audit Report"), "caption", true); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	if lastFormFile != "pr-42-audit.md" || lastFormBody != "# Audit Report" || lastThread != "777" {
+		t.Fatalf("unexpected multipart upload: file=%q body=%q thread=%q", lastFormFile, lastFormBody, lastThread)
+	}
+	mu.Unlock()
+
+	// Rate limiter: MaxMsgsPerMinute=2 -> 3rd sendMessage must sleep via SleepFn.
+	// Use a separate channel so earlier Forum Topic calls do not consume its 2-slot window.
+	rateCh := &delivery.TelegramChannel{
+		BotToken: "TEST", APIBaseURL: srv.URL, MaxMsgsPerMinute: 2,
+		SleepFn: ch.SleepFn,
+		RateLimitWait: func() {
+			mu.Lock()
+			sleepDurations = append(sleepDurations, time.Minute)
+			mu.Unlock()
+		},
+	}
+	before := len(sleepDurations)
+	_, _ = rateCh.SendHTML(context.Background(), "-100", "1", nil, false)
+	_, _ = rateCh.SendHTML(context.Background(), "-100", "2", nil, false)
+	_, _ = rateCh.SendHTML(context.Background(), "-100", "3", nil, false)
+	mu.Lock()
+	after := len(sleepDurations)
+	mu.Unlock()
+	if after <= before {
+		t.Fatalf("expected rate limiter to invoke SleepFn on 3rd request, sleeps=%v", sleepDurations)
+	}
+	mu.Lock()
+	methods := append([]string{}, calls...)
+	mu.Unlock()
+	if countMethod(methods, "sendMessage") < 5 {
+		t.Fatalf("expected 429 retry to re-issue sendMessage, calls=%v", methods)
+	}
+	found429Backoff := false
+	for _, d := range sleepDurations {
+		if d < time.Second {
+			found429Backoff = true
+			break
+		}
+	}
+	if !found429Backoff {
+		t.Fatalf("expected 429 retry_after backoff sleep, got %v", sleepDurations)
+	}
+	// Path traversal filename must be rejected BEFORE consuming a send slot or making HTTP calls.
+	travCh := &delivery.TelegramChannel{BotToken: "TEST", APIBaseURL: srv.URL, MaxMsgsPerMinute: 1}
+	if _, err := travCh.SendDocumentInThread(context.Background(), "-100", 777, "../secrets.env", []byte("x"), "", false); err == nil {
+		t.Fatal("path traversal filename must be rejected")
+	}
+}
+
+func TestTelegramPoller_PRCallbacksAndPendingPromptRecovery(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "/state.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	now := time.Now().UnixMilli()
+	wf, _, err := st.UpsertPRWorkflow(store.PRWorkflow{
+		WorkflowID: "prw-aaaa1111bbbb2222", RepoID: "repo-a", PRNumber: 9,
+		PRHeadSHA: "abc123", State: store.PRStateAwaitingTGDecision,
+		ProposedSemver: "1.0.1", AuditReportJSON: `{"go_evidence_summary":"PASS"}`,
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	threadID := int64(555)
+	chatID := int64(-100)
+	due := now + 24*int64(time.Hour/time.Millisecond)
+	_ = st.UpdatePRWorkflowTG(wf.WorkflowID, store.PRWorkflowTGUpdate{
+		TGChatID: &chatID, TGThreadID: &threadID, TopicCloseDueMs: &due,
+	}, now)
+	_, err = st.CreatePendingPrompt(store.PendingPrompt{
+		TGChatID: chatID, TGThreadID: threadID, TGUserID: 7, PromptMsgID: 88,
+		TargetKind: "pr_workflow", TargetID: wf.WorkflowID, ExpectedRev: wf.Rev,
+		ExpectedHeadSHA: wf.PRHeadSHA, ExpiresAtMs: now + 600_000,
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	updates := `{"ok":true,"result":[` +
+		`{"update_id":1,"message":{"message_id":101,"message_thread_id":555,"is_topic_message":true,"chat":{"id":-100,"type":"supergroup","is_forum":true},"from":{"id":7},"reply_to_message":{"message_id":88},"text":"please refine the error handling"}}` +
+		`]}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "getUpdates") {
+			_, _ = w.Write([]byte(updates))
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":1}}`))
+	}))
+	defer srv.Close()
+
+	called := false
+	poller := &delivery.TelegramPoller{
+		BotToken: "TEST", APIBaseURL: srv.URL, AllowedUserIDs: []string{"7"},
+		SleepFn: func(context.Context, time.Duration) error { return nil },
+		PRCallbacks: &stubPRCallbacks{
+			onText: func(_ context.Context, c string, th, u int64, actor, text string, replyTo int64) (string, error) {
+				called = true
+				if c != "-100" || th != 555 || u != 7 || replyTo != 88 {
+					t.Errorf("unexpected topic routing: chat=%s thread=%d user=%d reply=%d", c, th, u, replyTo)
+				}
+				p, err := st.FindActivePendingPromptByReply(c, u, replyTo, time.Now().UnixMilli())
+				if err != nil || p.TargetID != wf.WorkflowID {
+					t.Errorf("pending prompt not found across restart: %+v err=%v", p, err)
+				}
+				return "refine accepted", nil
+			},
+		},
+	}
+	if _, err := poller.PollOnce(context.Background(), 0); err != nil {
+		t.Fatal(err)
+	}
+	if !called {
+		t.Fatal("PR text callback was not routed from Forum Topic")
+	}
+}
+
+type stubPRCallbacks struct {
+	onText    func(context.Context, string, int64, int64, string, string, int64) (string, error)
+	hasThread func(string, int64, int64, int64) bool
+}
+
+func (s *stubPRCallbacks) HasPRContextInThread(chatID string, threadID, userID, replyTo int64) bool {
+	if s.hasThread != nil {
+		return s.hasThread(chatID, threadID, userID, replyTo)
+	}
+	return true
+}
+
+func TestTelegramPoller_PRThreadRepliesPreserveThreadIDAndGeneralFallsThrough(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		calls   []string
+		payload []map[string]any
+	)
+	updates := `{"ok":true,"result":[` +
+		`{"update_id":1,"message":{"message_id":10,"message_thread_id":555,"is_topic_message":true,"chat":{"id":-100,"type":"supergroup","is_forum":true},"from":{"id":7},"text":"/prs"}}` +
+		`,{"update_id":2,"message":{"message_id":11,"message_thread_id":555,"is_topic_message":true,"chat":{"id":-100,"type":"supergroup","is_forum":true},"from":{"id":7},"text":"hello PR"}}` +
+		`,{"update_id":4,"message":{"message_id":13,"message_thread_id":1,"is_topic_message":true,"chat":{"id":-100,"type":"supergroup","is_forum":true},"from":{"id":7},"text":"/approve card123"}}` +
+		`]}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "getUpdates") {
+			_, _ = w.Write([]byte(updates))
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		var p map[string]any
+		_ = json.Unmarshal(body, &p)
+		mu.Lock()
+		calls = append(calls, strings.TrimPrefix(r.URL.Path, "/botTEST/"))
+		payload = append(payload, p)
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":1}}`))
+	}))
+	defer srv.Close()
+
+	prTextCalls := 0
+	hasPRListCall := false
+	legacyApprove := ""
+	poller := &delivery.TelegramPoller{
+		BotToken: "TEST", APIBaseURL: srv.URL, AllowedUserIDs: []string{"7"},
+		PRCallbacks: &stubPRCallbacks{
+			onText: func(_ context.Context, _ string, th, _ int64, _, text string, _ int64) (string, error) {
+				if text == "/prs" {
+					hasPRListCall = true
+					return "📋 PR list", nil
+				}
+				prTextCalls++
+				return fmt.Sprintf("PR reply %d", th), nil
+			},
+			hasThread: func(_ string, th, _, _ int64) bool { return th == 555 },
+		},
+		Callbacks: &stubBotCallbacks{onApprove: func(_ context.Context, suffix string, _ int, _ string) (store.DecisionCard, string, error) {
+			legacyApprove = suffix
+			return store.DecisionCard{CardID: suffix}, "approved", nil
+		}},
+	}
+	if _, err := poller.PollOnce(context.Background(), 0); err != nil {
+		t.Fatal(err)
+	}
+	if prTextCalls != 1 {
+		t.Fatalf("expected 1 PR free-text call in topic 555, got %d", prTextCalls)
+	}
+	if hasPRListCall {
+		t.Fatalf("/prs in topic 555 must route to PRListFromTelegram, not PRTextFromTelegram")
+	}
+	if legacyApprove != "card123" {
+		t.Fatalf("threadID=1 /approve must fall through to v0.1, got %q", legacyApprove)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	var sendMessagesWithThread int
+	for i, m := range calls {
+		if m != "sendMessage" {
+			continue
+		}
+		thread, _ := payload[i]["message_thread_id"].(float64)
+		if int64(thread) == 555 {
+			sendMessagesWithThread++
+		}
+		if int64(thread) == 0 && strings.Contains(fmt.Sprint(payload[i]["text"]), "PR reply") {
+			t.Fatalf("PR topic reply leaked to General: %v", payload[i])
+		}
+	}
+	if sendMessagesWithThread != 2 {
+		t.Fatalf("PR topic replies must carry message_thread_id=555, got %d sends (%v)", sendMessagesWithThread, payload)
+	}
+}
+
+type stubBotCallbacks struct {
+	delivery.TelegramBotCallbacks
+	onApprove func(context.Context, string, int, string) (store.DecisionCard, string, error)
+}
+
+func (s *stubBotCallbacks) ApproveFromTelegram(ctx context.Context, suffix string, rev int, actor string) (store.DecisionCard, string, error) {
+	return s.onApprove(ctx, suffix, rev, actor)
+}
+
+func (s *stubBotCallbacks) GetCardByIDOrSuffix(id string) (store.DecisionCard, error) {
+	return store.DecisionCard{CardID: id}, nil
+}
+
+func (s *stubBotCallbacks) PreviewCardStrategy(context.Context, string) string { return "" }
+
+func (s *stubPRCallbacks) PRDecisionFromTelegram(context.Context, string, string, int, string) (string, error) {
+	return "ok", nil
+}
+func (s *stubPRCallbacks) PRListFromTelegram(context.Context, string, int64, string) (string, error) {
+	return "list", nil
+}
+func (s *stubPRCallbacks) PRTextFromTelegram(ctx context.Context, chatID string, threadID, userID int64, actor, text string, replyTo int64) (string, error) {
+	return s.onText(ctx, chatID, threadID, userID, actor, text, replyTo)
+}
+
+func countMethod(methods []string, want string) int {
+	n := 0
+	for _, m := range methods {
+		if m == want {
+			n++
+		}
+	}
+	return n
+}
+
+func jsonNumberString(v any) string {
+	b, _ := json.Marshal(v)
+	return strings.Trim(string(b), `"`)
+}
+
+func TestPRIntentClassifier_FixedASCIIBoundariesAndChineseQuestionWords(t *testing.T) {
+	cl := delivery.RulePRIntentClassifier{}
+	asks := []string{
+		"这个patch需要批准么",
+		"这个 patch 需要批准么",
+		"是否需要修改",
+		"如何打这个 patch",
+	}
+	for _, text := range asks {
+		if got := cl.Classify(delivery.PRClassifierInput{UserText: text}); got != delivery.PRIntentAsk {
+			t.Errorf("Classify(%q) = %q, want PRIntentAsk", text, got)
+		}
+	}
+	wholeWordCases := []struct {
+		text string
+		want delivery.PRIntent
+	}{
+		{"这个patch", delivery.PRIntent("BUMP:patch")},
+		{"切minor版本", delivery.PRIntent("BUMP:minor")},
+		{"unchanged behavior please", delivery.PRIntentUnknown},
+	}
+	for _, tc := range wholeWordCases {
+		if got := cl.Classify(delivery.PRClassifierInput{UserText: tc.text}); got != tc.want {
+			t.Errorf("Classify(%q) = %q, want %q", tc.text, got, tc.want)
+		}
+	}
+}

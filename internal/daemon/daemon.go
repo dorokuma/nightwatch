@@ -440,6 +440,15 @@ func (s *Supervisor) RunDaemon(ctx context.Context) error {
 		go watcher.RunLoop(ctx, w)
 	}
 
+	// Start Phase 2A GitHub PR discovery pollers + 24h Topic auto-close loop (Head-Drift is event-driven).
+	prWatchers := watcher.BuildPRPollers(s.cfg, s.store, s, func(repoID string) ([]int, error) {
+		return s.store.ListOpenPRNumbers(repoID)
+	})
+	for _, w := range prWatchers {
+		go watcher.RunLoop(ctx, w)
+	}
+	s.startPRTopicCloseLoop(ctx)
+
 	// Start autonomous background maintenance GC (orphan worktrees + WAL checkpoint)
 	if s.cfg.Autopilot.MaintenanceIntervalMinutes > 0 {
 		maintDur := time.Duration(s.cfg.Autopilot.MaintenanceIntervalMinutes) * time.Minute
