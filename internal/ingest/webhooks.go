@@ -30,6 +30,9 @@ type WebhookParseResult struct {
 	ResolveBranch   string
 	ResolveRepoName string
 	IgnoreReason    string
+	// RepoFullName carries the payload repository full name (GitHub repository.full_name /
+	// GitLab project.path_with_namespace) so multi-repo routing never misattributes a webhook.
+	RepoFullName string
 }
 
 // VerifyGitHubSignature validates `X-Hub-Signature-256: sha256=<hex>` directly over the raw request body bytes.
@@ -153,6 +156,7 @@ func ParseGitHubWebhook(headers http.Header, rawBody []byte, defaultRepoID, repo
 	if err := json.Unmarshal(rawBody, &payload); err != nil {
 		return res, fmt.Errorf("parse github webhook JSON: %w", err)
 	}
+	res.RepoFullName = strings.TrimSpace(payload.Repository.FullName)
 
 	actor := payload.Sender.Login
 	if payload.Sender.Type == "Bot" && actor != "" && !strings.HasSuffix(strings.ToLower(actor), "[bot]") {
@@ -539,6 +543,9 @@ func ParseGitLabWebhook(headers http.Header, rawBody []byte, defaultRepoID, repo
 			SHA    string `json:"sha"`
 			Status string `json:"status"`
 		} `json:"object_attributes"`
+		Project struct {
+			PathWithNamespace string `json:"path_with_namespace"`
+		} `json:"project"`
 		Builds []struct {
 			Name         string `json:"name"`
 			Stage        string `json:"stage"`
@@ -550,6 +557,7 @@ func ParseGitLabWebhook(headers http.Header, rawBody []byte, defaultRepoID, repo
 	if err := json.Unmarshal(rawBody, &payload); err != nil {
 		return res, fmt.Errorf("parse gitlab webhook JSON: %w", err)
 	}
+	res.RepoFullName = strings.TrimSpace(payload.Project.PathWithNamespace)
 
 	switch payload.ObjectKind {
 	case "build":

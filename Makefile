@@ -15,7 +15,7 @@ fmt:
 	gofmt -s -w .
 
 fmt-check:
-	@unformatted=$$(gofmt -s -l .); \
+	@unformatted="$$(gofmt -s -l .)" || exit $$?; \
 	if [ -n "$$unformatted" ]; then \
 		echo "ERROR: the following Go files are not formatted with 'gofmt -s':"; \
 		echo "$$unformatted"; \

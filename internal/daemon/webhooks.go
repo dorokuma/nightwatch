@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dorokuma/nightwatch/internal/config"
 	"github.com/dorokuma/nightwatch/internal/delivery"
 	"github.com/dorokuma/nightwatch/internal/ingest"
 	"github.com/dorokuma/nightwatch/internal/store"
@@ -138,6 +139,42 @@ func (s *Supervisor) handleGitLabWebhook(w http.ResponseWriter, r *http.Request)
 
 func (s *Supervisor) finishParsedWebhook(w http.ResponseWriter, ctx context.Context, parsed ingest.WebhookParseResult) {
 	nowMs := time.Now().UnixMilli()
+	// Route by payload repository full name (repository.full_name / project.path_with_namespace).
+	// Single-repo without remote_repo keeps legacy behavior; multi-repo or configured remote_repo
+	// NEVER misattributes an unmonitored repo to the first repo.
+	eff := s.cfg.EffectiveRepos()
+	var target config.RepoTargetConfig
+	routed := false
+	slug := strings.TrimSpace(parsed.RepoFullName)
+	if slug != "" {
+		if r, ok := s.cfg.RepoBySlug(slug); ok {
+			target = r
+			routed = true
+		}
+	}
+	if !routed {
+		if !s.cfg.IsMultiRepo() && len(eff) == 1 && (slug == "" || strings.TrimSpace(eff[0].RemoteRepo) == "") {
+			target = eff[0]
+			routed = true
+		}
+	}
+	if !routed {
+		_ = s.store.RecordIngestAudit(store.IngestAuditEntry{
+			EventID:     parsed.DeliveryID,
+			Provider:    parsed.Provider,
+			SourceKind:  "webhook",
+			RepoID:      slug,
+			Branch:      parsed.Event.Branch,
+			Verdict:     "IGNORED",
+			Reason:      "unmonitored_repo",
+			Detail:      parsed.Event.Title,
+			CreatedAtMs: nowMs,
+		})
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ignored", "reason": "unmonitored_repo"})
+		return
+	}
+	repoID := target.RepoID()
+
 	if parsed.DeliveryID != "" {
 		first, err := s.store.RecordDeliveryOnce(parsed.Provider, parsed.DeliveryID, nowMs)
 		if err == nil && !first {
@@ -145,7 +182,7 @@ func (s *Supervisor) finishParsedWebhook(w http.ResponseWriter, ctx context.Cont
 				EventID:     parsed.DeliveryID,
 				Provider:    parsed.Provider,
 				SourceKind:  "webhook",
-				RepoID:      s.cfg.RepoID(),
+				RepoID:      repoID,
 				Branch:      parsed.Event.Branch,
 				Verdict:     "DUPLICATE_DELIVERY",
 				Reason:      "IDEMPOTENT_REPLAY_IGNORED",
@@ -162,7 +199,7 @@ func (s *Supervisor) finishParsedWebhook(w http.ResponseWriter, ctx context.Cont
 			EventID:     parsed.DeliveryID,
 			Provider:    parsed.Provider,
 			SourceKind:  "webhook",
-			RepoID:      s.cfg.RepoID(),
+			RepoID:      repoID,
 			Verdict:     "IGNORED",
 			Reason:      parsed.IgnoreReason,
 			CreatedAtMs: nowMs,
@@ -171,12 +208,12 @@ func (s *Supervisor) finishParsedWebhook(w http.ResponseWriter, ctx context.Cont
 		return
 
 	case ingest.WebhookActionResolveStale:
-		n, _ := s.store.ResolveStaleCardsForBranch(s.cfg.RepoID(), parsed.ResolveBranch, "auto-resolved by "+parsed.Provider+" green signal", nowMs)
+		n, _ := s.store.ResolveStaleCardsForBranch(repoID, parsed.ResolveBranch, "auto-resolved by "+parsed.Provider+" green signal", nowMs)
 		_ = s.store.RecordIngestAudit(store.IngestAuditEntry{
 			EventID:     parsed.DeliveryID,
 			Provider:    parsed.Provider,
 			SourceKind:  "webhook",
-			RepoID:      s.cfg.RepoID(),
+			RepoID:      repoID,
 			Branch:      parsed.ResolveBranch,
 			Verdict:     "RESOLVED_STALE",
 			Reason:      fmt.Sprintf("auto-archived %d stale pending card(s)", n),
@@ -186,6 +223,11 @@ func (s *Supervisor) finishParsedWebhook(w http.ResponseWriter, ctx context.Cont
 		return
 
 	case ingest.WebhookActionTrigger:
+		parsed.Event.RepoID = repoID
+		parsed.Event.RepoRoot = target.Path
+		if strings.TrimSpace(parsed.Event.Branch) == "" {
+			parsed.Event.Branch = target.DefaultBranch
+		}
 		out, err := s.SubmitEventWithProvider(ctx, parsed.Provider, parsed.Event)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)

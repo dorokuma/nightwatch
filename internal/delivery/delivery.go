@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/dorokuma/nightwatch/internal/config"
+	"github.com/dorokuma/nightwatch/internal/netutil"
 	"github.com/dorokuma/nightwatch/internal/store"
 )
 
@@ -251,11 +252,15 @@ func BuildChannels(cfg config.Config) []Channel {
 		})
 	}
 	if cfg.Delivery.Telegram.Enabled && strings.TrimSpace(cfg.Delivery.Telegram.BotToken) != "" && strings.TrimSpace(cfg.Delivery.Telegram.ChatID) != "" {
-		channels = append(channels, &TelegramChannel{
+		tg := &TelegramChannel{
 			BotToken:   strings.TrimSpace(cfg.Delivery.Telegram.BotToken),
 			ChatID:     cfg.Delivery.Telegram.ChatID,
 			APIBaseURL: cfg.Delivery.Telegram.APIBaseURL,
-		})
+		}
+		if len(cfg.Network.ProxyFallbackChain) > 0 {
+			tg.Client = netutil.NewHTTPClient(cfg.Network.ProxyConfig(), 12*time.Second)
+		}
+		channels = append(channels, tg)
 	}
 	return channels
 }

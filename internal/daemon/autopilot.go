@@ -30,6 +30,33 @@ func (s *Supervisor) getReviewer() agent.Reviewer {
 	return s.reviewer
 }
 
+// getReviewerForRepo returns a reviewer appropriate for rc. If a custom reviewer was injected via
+// SetReviewer it is honored; otherwise a per-repo reviewer is lazily created and cached by repoID
+// so per-repo reviewer_enabled=true works even when global reviewer_enabled=false.
+func (s *Supervisor) getReviewerForRepo(rc config.Config) agent.Reviewer {
+	s.reviewersMu.Lock()
+	defer s.reviewersMu.Unlock()
+	if !rc.Autopilot.ReviewerEnabled {
+		return nil
+	}
+	if s.reviewer != nil {
+		return s.reviewer
+	}
+	repoID := rc.RepoID()
+	if rev, ok := s.reviewers[repoID]; ok {
+		return rev
+	}
+	rev, err := agent.NewReviewerFromConfig(rc)
+	if err != nil || rev == nil {
+		return s.reviewer
+	}
+	if s.reviewers == nil {
+		s.reviewers = make(map[string]agent.Reviewer)
+	}
+	s.reviewers[repoID] = rev
+	return rev
+}
+
 // SetPRPublisher injects a custom PRPublisher (defaults to worktree.GHPRPublisher using `gh pr create`).
 func (s *Supervisor) SetPRPublisher(p worktree.PRPublisher) {
 	s.mu.Lock()
@@ -88,12 +115,13 @@ func (s *Supervisor) tryAutopilotZeroTouchLand(
 	baselineFailed bool,
 	reviewVerdict policy.ReviewVerdict,
 	eff playbook.EffectivePolicy,
+	rc config.Config,
 	tgProg *tgProgressTracker,
 ) (handled bool, escalationReason string, err error) {
 	nowMs := time.Now().UnixMilli()
 
 	// Fail-Closed sandbox check for autopilot write engines (e.g., pig/pi without bwrap)
-	if !agent.HasKernelSandbox(s.engine) && !s.cfg.Autopilot.AllowUnsandboxedEngine {
+	if !agent.HasKernelSandbox(s.engine) && !rc.Autopilot.AllowUnsandboxedEngine {
 		reason := fmt.Sprintf("engine %q has no kernel sandbox (install bwrap or set autopilot.allow_unsandboxed_engine=true)", s.engine.Name())
 		s.recordActivity(run.RunID, "elicitation", "Autopilot escalated: unsandboxed write engine", reason,
 			makePlan("completed", "completed", "completed", "completed", "completed"))
@@ -104,7 +132,11 @@ func (s *Supervisor) tryAutopilotZeroTouchLand(
 	if prevErr != nil {
 		return false, "apply preview failed: " + prevErr.Error(), nil
 	}
-	metrics, _ := s.store.AutopilotMetrics(s.cfg.RepoID(), nowMs)
+	metricsRepoID := run.RepoID
+	if strings.TrimSpace(metricsRepoID) == "" {
+		metricsRepoID = rc.RepoID()
+	}
+	metrics, _ := s.store.AutopilotMetrics(metricsRepoID, nowMs)
 
 	cand := policy.Candidate{
 		AutonomyMode:       eff.AutonomyMode,
@@ -126,7 +158,7 @@ func (s *Supervisor) tryAutopilotZeroTouchLand(
 		Review:             reviewVerdict,
 	}
 
-	dec := policy.Evaluate(cand, s.cfg.Autopilot)
+	dec := policy.Evaluate(cand, rc.Autopilot)
 	if !dec.AllowAutoApply {
 		s.recordActivity(run.RunID, "elicitation", "Autopilot Policy Gate escalated to human approval", dec.Summary,
 			makePlan("completed", "completed", "completed", "completed", "completed"))
@@ -150,9 +182,9 @@ func (s *Supervisor) tryAutopilotZeroTouchLand(
 	// Capture exact expectedTargetSHA so ApplyZeroTouch rejects any concurrent drift (eliminates TOCTOU!).
 	overridePatchSHA := ""
 	expectedTargetSHA := preview.PreApplyRefSHA
-	if s.cfg.Autopilot.FreshBaseReverify {
+	if rc.Autopilot.FreshBaseReverify {
 		freshSHA, borsTargetSHA, drifted, driftErr := s.worktree.ComputeFreshMergedCommit(ctx, worktree.ApplySpec{
-			RepoPath:       s.cfg.Repo.Path,
+			RepoPath:       rc.Repo.Path,
 			TargetBranch:   card.Branch,
 			BaseCommitSHA:  card.BaseCommitSHA,
 			PatchCommitSHA: card.PatchCommitSHA,
@@ -174,9 +206,9 @@ func (s *Supervisor) tryAutopilotZeroTouchLand(
 				fmt.Sprintf("re-running %s on merged commit %s", eff.VerifyCmd, shortSHA(freshSHA)),
 				makePlan("completed", "completed", "completed", "in_progress", "pending"))
 			reverifyRes, revErr := s.worktree.VerifyCommitInEphemeralWorktree(
-				ctx, s.cfg.Repo.Path, s.cfg.WorktreesRoot(), "bors-"+run.RunID,
-				freshSHA, s.cfg.Worktree.SetupCmd, eff.VerifyCmd,
-				time.Duration(s.cfg.Gate.TimeoutSec)*time.Second, s.cfg.Worktree.PassthroughEnv...,
+				ctx, rc.Repo.Path, rc.WorktreesRoot(), "bors-"+run.RunID,
+				freshSHA, rc.Worktree.SetupCmd, eff.VerifyCmd,
+				time.Duration(rc.Gate.TimeoutSec)*time.Second, rc.Worktree.PassthroughEnv...,
 			)
 			if revErr != nil || reverifyRes.ExitCode != 0 {
 				reason := fmt.Sprintf("Bors fresh-base re-verification failed on drifted %s (exit=%d); kept main green and escalated", card.Branch, reverifyRes.ExitCode)
@@ -189,7 +221,7 @@ func (s *Supervisor) tryAutopilotZeroTouchLand(
 	}
 
 	// Stage 6b: Auto-PR Mode (for branch-protected repos where direct push to main is forbidden)
-	if s.cfg.Autopilot.PRMode {
+	if rc.Autopilot.PRMode {
 		commitSHA := card.PatchCommitSHA
 		if overridePatchSHA != "" {
 			commitSHA = overridePatchSHA
@@ -201,7 +233,7 @@ func (s *Supervisor) tryAutopilotZeroTouchLand(
 		headBranch := "nightwatch/auto-" + strings.ReplaceAll(shortID, "_", "-")
 
 		tgProg.Update(ctx, fmt.Sprintf("Autopilot PR Mode — materializing %s & opening Pull Request...", headBranch))
-		if matErr := s.worktree.MaterializeBranch(ctx, s.cfg.Repo.Path, headBranch, commitSHA); matErr != nil {
+		if matErr := s.worktree.MaterializeBranch(ctx, rc.Repo.Path, headBranch, commitSHA); matErr != nil {
 			return false, "materialize PR branch failed: " + matErr.Error(), nil
 		}
 
@@ -225,18 +257,18 @@ func (s *Supervisor) tryAutopilotZeroTouchLand(
 			prTitle = "fix: " + prTitle
 		}
 		prRes, prErr := s.getPRPublisher().PublishPR(ctx, worktree.PRSpec{
-			RepoPath:     s.cfg.Repo.Path,
-			Remote:       s.cfg.Autopilot.AutoPushRemote,
+			RepoPath:     rc.Repo.Path,
+			Remote:       rc.Autopilot.AutoPushRemote,
 			BaseBranch:   card.Branch,
 			HeadBranch:   headBranch,
 			CommitSHA:    commitSHA,
 			Title:        prTitle,
 			BodyMarkdown: prBody,
-			Draft:        s.cfg.Autopilot.PRDraft,
-			AutoMerge:    s.cfg.Autopilot.PRAutoMerge,
+			Draft:        rc.Autopilot.PRDraft,
+			AutoMerge:    rc.Autopilot.PRAutoMerge,
 		})
 		if prErr != nil {
-			_, _ = s.worktree.UndoZeroTouchApply(context.Background(), s.cfg.Repo.Path, card.Branch, "", commitSHA, headBranch)
+			_, _ = s.worktree.UndoZeroTouchApply(context.Background(), rc.Repo.Path, card.Branch, "", commitSHA, headBranch)
 			return false, "auto-PR publish failed (escalated safely): " + prErr.Error(), nil
 		}
 
@@ -246,7 +278,7 @@ func (s *Supervisor) tryAutopilotZeroTouchLand(
 		}
 		_ = s.store.RecordApplyUndo(store.ApplyUndoRecord{
 			CardID:           applyingCard.CardID,
-			RepoPath:         s.cfg.Repo.Path,
+			RepoPath:         rc.Repo.Path,
 			TargetBranch:     applyingCard.Branch,
 			PreApplyRefSHA:   expectedTargetSHA,
 			AppliedCommitSHA: commitSHA,
@@ -259,7 +291,7 @@ func (s *Supervisor) tryAutopilotZeroTouchLand(
 		if compErr != nil {
 			return false, "complete PR card failed: " + compErr.Error(), nil
 		}
-		_ = s.worktree.Teardown(context.Background(), s.cfg.Repo.Path, applyingCard.RunID, applyingCard.WorktreePath, true)
+		_ = s.worktree.Teardown(context.Background(), rc.Repo.Path, applyingCard.RunID, applyingCard.WorktreePath, true)
 		_ = s.store.RecordAutoApply(store.AutoApplyRecord{
 			CardID:          finalCard.CardID,
 			RunID:           run.RunID,
@@ -325,16 +357,16 @@ func (s *Supervisor) tryAutopilotZeroTouchLand(
 	touchedJoined := strings.Join(snap.Stats.TouchedPaths, ", ")
 
 	// Stage 7: Post-Apply Canary / Soak Verification + Instant Auto-Rollback (Argo Rollouts pattern)
-	if s.cfg.Autopilot.PostApplyVerify {
-		if s.cfg.Autopilot.SoakSeconds > 0 {
-			tgProg.Update(ctx, fmt.Sprintf("Soaking %ds before post-apply health check...", s.cfg.Autopilot.SoakSeconds))
+	if rc.Autopilot.PostApplyVerify {
+		if rc.Autopilot.SoakSeconds > 0 {
+			tgProg.Update(ctx, fmt.Sprintf("Soaking %ds before post-apply health check...", rc.Autopilot.SoakSeconds))
 			select {
 			case <-ctx.Done():
-			case <-time.After(time.Duration(s.cfg.Autopilot.SoakSeconds) * time.Second):
+			case <-time.After(time.Duration(rc.Autopilot.SoakSeconds) * time.Second):
 			}
 		}
 
-		postCmd := strings.TrimSpace(s.cfg.Autopilot.PostApplyCmd)
+		postCmd := strings.TrimSpace(rc.Autopilot.PostApplyCmd)
 		if postCmd == "" {
 			postCmd = eff.VerifyCmd
 		}
@@ -344,9 +376,9 @@ func (s *Supervisor) tryAutopilotZeroTouchLand(
 			makePlan("completed", "completed", "completed", "in_progress", "in_progress"))
 
 		postRes, postErr := s.worktree.VerifyCommitInEphemeralWorktree(
-			context.Background(), s.cfg.Repo.Path, s.cfg.WorktreesRoot(), "postverify-"+run.RunID,
-			applyRes.AppliedCommit, s.cfg.Worktree.SetupCmd, postCmd,
-			time.Duration(s.cfg.Gate.TimeoutSec)*time.Second, s.cfg.Worktree.PassthroughEnv...,
+			context.Background(), rc.Repo.Path, rc.WorktreesRoot(), "postverify-"+run.RunID,
+			applyRes.AppliedCommit, rc.Worktree.SetupCmd, postCmd,
+			time.Duration(rc.Gate.TimeoutSec)*time.Second, rc.Worktree.PassthroughEnv...,
 		)
 
 		if postErr != nil || postRes.ExitCode != 0 {
@@ -356,7 +388,7 @@ func (s *Supervisor) tryAutopilotZeroTouchLand(
 			}
 			rolledBackOK := false
 			rollbackDetail := fmt.Sprintf("post-apply check failed (exit=%d); auto_rollback_on_failure=false — MANUAL ACTION REQUIRED", postRes.ExitCode)
-			if s.cfg.Autopilot.AutoRollbackOnFailure {
+			if rc.Autopilot.AutoRollbackOnFailure {
 				undoRec, uErr := s.store.GetApplyUndo(appliedCard.CardID)
 				if uErr != nil {
 					rollbackDetail = fmt.Sprintf("post-apply failed (exit=%d); ROLLBACK FAILED (missing undo record: %v) — MANUAL ACTION REQUIRED", postRes.ExitCode, uErr)
@@ -405,11 +437,11 @@ func (s *Supervisor) tryAutopilotZeroTouchLand(
 
 	// Optional explicit opt-in Auto-Push after post-apply verification passes
 	pushNote := ""
-	if s.cfg.Autopilot.AutoPush && applyRes.FallbackBranch == "" {
-		if _, pErr := s.worktree.PushBranch(context.Background(), s.cfg.Repo.Path, s.cfg.Autopilot.AutoPushRemote, appliedCard.Branch); pErr != nil {
+	if rc.Autopilot.AutoPush && applyRes.FallbackBranch == "" {
+		if _, pErr := s.worktree.PushBranch(context.Background(), rc.Repo.Path, rc.Autopilot.AutoPushRemote, appliedCard.Branch); pErr != nil {
 			pushNote = fmt.Sprintf(" (auto_push failed: %v)", pErr)
 		} else {
-			pushNote = fmt.Sprintf(" · pushed to %s/%s", s.cfg.Autopilot.AutoPushRemote, appliedCard.Branch)
+			pushNote = fmt.Sprintf(" · pushed to %s/%s", rc.Autopilot.AutoPushRemote, appliedCard.Branch)
 		}
 	}
 
@@ -434,7 +466,11 @@ func (s *Supervisor) tryAutopilotZeroTouchLand(
 }
 
 func (s *Supervisor) deliverAutopilotOutcome(ctx context.Context, card store.DecisionCard, note string, tgProg *tgProgressTracker, urgent bool) {
-	notifyMode := strings.ToLower(strings.TrimSpace(s.cfg.Autopilot.NotifyMode))
+	rc := s.cfg
+	if resolved, err := s.configForRepo(card.RepoID); err == nil {
+		rc = resolved
+	}
+	notifyMode := strings.ToLower(strings.TrimSpace(rc.Autopilot.NotifyMode))
 	if notifyMode == "" {
 		notifyMode = "silent_receipt"
 	}
@@ -468,8 +504,11 @@ func (s *Supervisor) deliverAutopilotOutcome(ctx context.Context, card store.Dec
 // RunMaintenance executes autonomous background hygiene (orphan worktree GC + SQLite log compaction + WAL checkpoint).
 func (s *Supervisor) RunMaintenance(ctx context.Context) error {
 	nowMs := time.Now().UnixMilli()
-	if activeIDs, err := s.store.ActiveRunIDs(s.cfg.RepoID()); err == nil {
-		_, _ = s.worktree.ReconcileOrphans(ctx, s.cfg.Repo.Path, s.cfg.WorktreesRoot(), activeIDs)
+	for _, repo := range s.cfg.EffectiveRepos() {
+		repoID := repo.RepoID()
+		if activeIDs, err := s.store.ActiveRunIDs(repoID); err == nil {
+			_, _ = s.worktree.ReconcileOrphans(ctx, repo.Path, s.cfg.WorktreesRootFor(repoID), activeIDs)
+		}
 	}
 	return s.store.RunMaintenance(nowMs)
 }
@@ -478,6 +517,31 @@ func (s *Supervisor) FormatDigestHTML(_ context.Context) string {
 	nowMs := time.Now().UnixMilli()
 	stats, _ := s.store.Stats(nowMs)
 	sc, _ := s.store.ShadowScorecard()
+	if s.cfg.IsMultiRepo() {
+		eff := s.cfg.EffectiveRepos()
+		var b strings.Builder
+		fmt.Fprintf(&b, "📊 <b>Nightwatch Autopilot Digest</b>\n\n"+
+			"<b>Mode:</b> <code>%s</code> · <b>Repos:</b> %d enabled\n\n",
+			html.EscapeString(s.EffectiveAutonomyMode()), len(eff))
+		for _, r := range eff {
+			ap, _ := s.store.AutopilotMetrics(r.RepoID(), nowMs)
+			rc, err := s.configForRepo(r.RepoID())
+			if err != nil {
+				rc = s.cfg
+			}
+			fmt.Fprintf(&b, "• <b>%s</b> · landed <b>%d</b> (%d post-verified, %d rolled back) · <code>%d/%d</code> hourly · <code>%d/%d</code> daily\n",
+				html.EscapeString(r.Name), ap.TotalAutoApplied, ap.TotalPostVerified, ap.TotalRolledBack,
+				ap.HourlyAutoApplies, rc.Autopilot.MaxHourlyAutoApplies,
+				ap.DailyAutoApplies, rc.Autopilot.MaxDailyAutoApplies)
+		}
+		fmt.Fprintf(&b, "\n<b>Noise Shield:</b> <code>%d</code> anti-loop dropped · <code>%d</code> flaky CI skipped ($0)\n"+
+			"<b>Pending Human Review:</b> <b>%d</b> card(s) · <b>Open Circuits:</b> <b>%d</b>\n"+
+			"<b>24h Cost:</b> <code>$%.4f / $%.2f</code>",
+			stats.DroppedEventsTotal, sc.FlakySavedRuns,
+			stats.PendingCards, stats.OpenCircuits,
+			config.MicrosToUSD(stats.Rolling24hCostMicro), s.cfg.Budget.MaxDailyCostUSD)
+		return b.String()
+	}
 	ap, _ := s.store.AutopilotMetrics(s.cfg.RepoID(), nowMs)
 	return fmt.Sprintf(
 		"📊 <b>Nightwatch Autopilot Digest</b>\n\n"+
@@ -501,7 +565,11 @@ func (s *Supervisor) FormatDigestHTML(_ context.Context) string {
 }
 
 func (s *Supervisor) FormatFixMemoryHTML(limit int) string {
-	entries, err := s.store.ListFixMemory(s.cfg.RepoID(), limit)
+	repoID := s.cfg.RepoID()
+	if len(s.cfg.Repos) > 0 {
+		repoID = ""
+	}
+	entries, err := s.store.ListFixMemory(repoID, limit)
 	if err != nil || len(entries) == 0 {
 		return "🧠 <b>Episodic Fix Memory</b>\nNo verified fix memories recorded yet."
 	}

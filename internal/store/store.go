@@ -185,6 +185,14 @@ type FlushOutcome struct {
 	CreatedRuns       []Run
 	SupersededRunIDs  []string
 	CircuitSkippedFPs []string
+	CircuitSkipped    []CircuitSkip
+}
+
+// CircuitSkip attributes a fingerprint skipped by an OPEN circuit to its owning repo/branch.
+type CircuitSkip struct {
+	RepoID      string
+	Branch      string
+	Fingerprint string
 }
 
 type Store struct {
@@ -215,6 +223,10 @@ func Open(dbPath string) (*Store, error) {
 		return nil, err
 	}
 	if err := migrateV3(writer); err != nil {
+		_ = writer.Close()
+		return nil, err
+	}
+	if err := migrateV4(writer); err != nil {
 		_ = writer.Close()
 		return nil, err
 	}
@@ -614,7 +626,18 @@ func (s *Store) IngestToDebounce(ev ingest.TriggerEvent, verdict ingest.Verdict,
 
 // FlushDueBuckets promotes mature debounce buckets into durable QUEUED runs while checking
 // fingerprint circuit breakers and coalescing into existing in-flight runs on the same commit+fingerprint.
+// This is the v0.1 single-repo compatibility wrapper around FlushDueBucketsForRepos.
 func (s *Store) FlushDueBuckets(nowMs int64, defaultBaseSHA string, maxRecoveryAttempts int) (FlushOutcome, error) {
+	return s.flushDueBuckets(nowMs, defaultBaseSHA, nil, maxRecoveryAttempts)
+}
+
+// FlushDueBucketsForRepos is the multi-repo flush entry point: each bucket resolves its default
+// base HEAD SHA from its own repo_id via headSHAByRepo (never cross-wiring another repo's HEAD).
+func (s *Store) FlushDueBucketsForRepos(nowMs int64, headSHAByRepo map[string]string, maxRecoveryAttempts int) (FlushOutcome, error) {
+	return s.flushDueBuckets(nowMs, "", headSHAByRepo, maxRecoveryAttempts)
+}
+
+func (s *Store) flushDueBuckets(nowMs int64, defaultBaseSHA string, headSHAByRepo map[string]string, maxRecoveryAttempts int) (FlushOutcome, error) {
 	if nowMs <= 0 {
 		nowMs = time.Now().UnixMilli()
 	}
@@ -681,7 +704,12 @@ func (s *Store) FlushDueBuckets(nowMs int64, defaultBaseSHA string, maxRecoveryA
 
 		baseSHA := b.commitSHA
 		if baseSHA == "" {
-			baseSHA = defaultBaseSHA
+			if headSHAByRepo != nil {
+				baseSHA = strings.TrimSpace(headSHAByRepo[b.repoID])
+			}
+			if baseSHA == "" {
+				baseSHA = defaultBaseSHA
+			}
 		}
 
 		// Check per-fingerprint circuit breaker (CLOSED / OPEN / HALF_OPEN)
@@ -691,6 +719,7 @@ func (s *Store) FlushDueBuckets(nowMs int64, defaultBaseSHA string, maxRecoveryA
 		}
 		if !allowedByCircuit {
 			out.CircuitSkippedFPs = append(out.CircuitSkippedFPs, b.fingerprint)
+			out.CircuitSkipped = append(out.CircuitSkipped, CircuitSkip{RepoID: b.repoID, Branch: b.branch, Fingerprint: b.fingerprint})
 			continue
 		}
 
@@ -1731,34 +1760,39 @@ func escapeLikeLiteral(s string) string {
 }
 
 func (s *Store) ListCards(statusFilter string, limit int) ([]DecisionCard, error) {
+	return s.ListCardsForRepo("", statusFilter, limit)
+}
+
+// ListCardsForRepo lists decision cards, optionally filtered to a single repo_id (empty = all repos).
+func (s *Store) ListCardsForRepo(repoID, statusFilter string, limit int) ([]DecisionCard, error) {
 	if limit <= 0 {
 		limit = 50
 	}
 	var (
-		rows *sql.Rows
-		err  error
+		where []string
+		args  []any
 	)
-	if statusFilter != "" && statusFilter != "ALL" {
-		rows, err = s.reader.Query(
-			`SELECT card_id, run_id, repo_id, branch, fault_fingerprint, rev, card_kind, status, risk_level,
-			        base_commit_sha, patch_commit_sha, patch_sha256, patch_diff, changed_files, added_lines, deleted_lines,
-			        coalesced_count, trigger_summary, root_cause, gate_integrity_badge, gate_command, gate_exit_code,
-			        gate_duration_ms, gate_output_excerpt, worktree_path, apply_outcome, decided_by, decided_at_ms,
-			        created_at_ms, updated_at_ms
-			 FROM decision_cards WHERE status = ? ORDER BY updated_at_ms DESC LIMIT ?`,
-			statusFilter, limit,
-		)
-	} else {
-		rows, err = s.reader.Query(
-			`SELECT card_id, run_id, repo_id, branch, fault_fingerprint, rev, card_kind, status, risk_level,
-			        base_commit_sha, patch_commit_sha, patch_sha256, patch_diff, changed_files, added_lines, deleted_lines,
-			        coalesced_count, trigger_summary, root_cause, gate_integrity_badge, gate_command, gate_exit_code,
-			        gate_duration_ms, gate_output_excerpt, worktree_path, apply_outcome, decided_by, decided_at_ms,
-			        created_at_ms, updated_at_ms
-			 FROM decision_cards ORDER BY updated_at_ms DESC LIMIT ?`,
-			limit,
-		)
+	if strings.TrimSpace(repoID) != "" {
+		where = append(where, "repo_id = ?")
+		args = append(args, repoID)
 	}
+	if statusFilter != "" && statusFilter != "ALL" {
+		where = append(where, "status = ?")
+		args = append(args, statusFilter)
+	}
+	query := `SELECT card_id, run_id, repo_id, branch, fault_fingerprint, rev, card_kind, status, risk_level,
+		        base_commit_sha, patch_commit_sha, patch_sha256, patch_diff, changed_files, added_lines, deleted_lines,
+		        coalesced_count, trigger_summary, root_cause, gate_integrity_badge, gate_command, gate_exit_code,
+		        gate_duration_ms, gate_output_excerpt, worktree_path, apply_outcome, decided_by, decided_at_ms,
+		        created_at_ms, updated_at_ms
+		 FROM decision_cards`
+	if len(where) > 0 {
+		query += " WHERE " + strings.Join(where, " AND ")
+	}
+	query += " ORDER BY updated_at_ms DESC LIMIT ?"
+	args = append(args, limit)
+
+	rows, err := s.reader.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}

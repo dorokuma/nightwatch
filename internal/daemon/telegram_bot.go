@@ -2,8 +2,10 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"html"
+	"net/http"
 	"strings"
 	"time"
 
@@ -11,12 +13,44 @@ import (
 	"github.com/dorokuma/nightwatch/internal/delivery"
 	"github.com/dorokuma/nightwatch/internal/doctor"
 	"github.com/dorokuma/nightwatch/internal/ingest"
+	"github.com/dorokuma/nightwatch/internal/netutil"
 	"github.com/dorokuma/nightwatch/internal/store"
 )
+
+// cachedTelegramHTTPClient builds and caches one proxy-fallback HTTP client for Telegram API calls.
+func (s *Supervisor) cachedTelegramHTTPClient() *http.Client {
+	s.tgHTTPOnce.Do(func() {
+		s.tgHTTPClient = s.telegramHTTPClient()
+	})
+	return s.tgHTTPClient
+}
+
+// telegramHTTPClient builds the proxy-fallback HTTP client for Telegram API calls when [network] is configured.
+func (s *Supervisor) telegramHTTPClient() *http.Client {
+	if len(s.cfg.Network.ProxyFallbackChain) == 0 {
+		return nil
+	}
+	return netutil.NewHTTPClient(s.cfg.Network.ProxyConfig(), 12*time.Second)
+}
+
+// telegramPollerHTTPClient uses a timeout long enough for getUpdates long polling.
+func (s *Supervisor) telegramPollerHTTPClient() *http.Client {
+	if len(s.cfg.Network.ProxyFallbackChain) == 0 {
+		return nil
+	}
+	timeout := s.cfg.Delivery.Telegram.PollTimeoutSec + 15
+	if timeout < 30 {
+		timeout = 30
+	}
+	return netutil.NewHTTPClient(s.cfg.Network.ProxyConfig(), time.Duration(timeout)*time.Second)
+}
 
 func (s *Supervisor) telegramChannel() *delivery.TelegramChannel {
 	for _, ch := range s.channels {
 		if tc, ok := ch.(*delivery.TelegramChannel); ok {
+			if tc.Client == nil {
+				tc.Client = s.cachedTelegramHTTPClient()
+			}
 			return tc
 		}
 	}
@@ -25,6 +59,7 @@ func (s *Supervisor) telegramChannel() *delivery.TelegramChannel {
 			BotToken:   strings.TrimSpace(s.cfg.Delivery.Telegram.BotToken),
 			ChatID:     s.cfg.Delivery.Telegram.ChatID,
 			APIBaseURL: s.cfg.Delivery.Telegram.APIBaseURL,
+			Client:     s.cachedTelegramHTTPClient(),
 		}
 	}
 	return nil
@@ -36,11 +71,44 @@ func (s *Supervisor) FormatStatusHTML(_ context.Context) string {
 	nowMs := time.Now().UnixMilli()
 	stats, _ := s.store.Stats(nowMs)
 	sc, _ := s.store.ShadowScorecard()
-	ap, _ := s.store.AutopilotMetrics(s.cfg.RepoID(), nowMs)
 	pausedBadge := "▶️ ACTIVE"
 	if s.IsPaused() {
 		pausedBadge = "⏸ PAUSED"
 	}
+	if len(s.cfg.Repos) > 0 {
+		eff := s.cfg.EffectiveRepos()
+		ap, _ := s.store.AutopilotMetrics("", nowMs)
+		var b strings.Builder
+		fmt.Fprintf(&b, "🦉 <b>Nightwatch Status</b> · %s\n\n", pausedBadge)
+		fmt.Fprintf(&b, "<b>Repos:</b> %d enabled\n", len(eff))
+		for _, r := range eff {
+			rm, _ := s.store.AutopilotMetrics(r.RepoID(), nowMs)
+			fmt.Fprintf(&b, "• <code>%s</code> (<code>%s</code>) — %d landed, %d rolled back, %d memories\n",
+				html.EscapeString(r.Name), html.EscapeString(r.DefaultBranch),
+				rm.TotalAutoApplied, rm.TotalRolledBack, rm.PositiveMemories+rm.NegativeMemories)
+		}
+		fmt.Fprintf(&b, "<b>Engine:</b> <code>%s</code> · <b>Mode:</b> <code>%s</code>\n", html.EscapeString(s.engine.Name()), html.EscapeString(s.EffectiveAutonomyMode()))
+		fmt.Fprintf(&b, "<b>Queues:</b> %d debouncing · %d queued · %d running\n", stats.ActiveBuckets, stats.QueuedRuns, stats.RunningRuns)
+		// Per-repo hourly caps are summed for cross-repo status display; never divide cross-repo
+		// totals by a single repo's cap.
+		maxHourlySum := 0
+		for _, r := range eff {
+			rc, err := s.configForRepo(r.RepoID())
+			if err != nil {
+				rc = s.cfg
+			}
+			maxHourlySum += rc.Autopilot.MaxHourlyAutoApplies
+		}
+		fmt.Fprintf(&b, "<b>Autopilot (per-repo caps sum):</b> <b>%d</b> landed (<b>%d</b> post-verified, <b>%d</b> rolled back) · <code>%d/%d</code> hr\n",
+			ap.TotalAutoApplied, ap.TotalPostVerified, ap.TotalRolledBack, ap.HourlyAutoApplies, maxHourlySum)
+		fmt.Fprintf(&b, "<b>Inbox:</b> <b>%d</b> pending card(s) (%d ready, %d blocked)\n", stats.PendingCards, stats.AwaitingApproval, stats.DiagnosedBlocked)
+		fmt.Fprintf(&b, "<b>Trust:</b> %d anti-loop dropped · %d flaky CI saved ($0) · %d fix memories\n",
+			stats.DroppedEventsTotal, sc.FlakySavedRuns, ap.PositiveMemories+ap.NegativeMemories)
+		fmt.Fprintf(&b, "<b>24h Budget:</b> <code>$%.4f / $%.2f</code> (%d open circuits)",
+			config.MicrosToUSD(stats.Rolling24hCostMicro), s.cfg.Budget.MaxDailyCostUSD, stats.OpenCircuits)
+		return b.String()
+	}
+	ap, _ := s.store.AutopilotMetrics(s.cfg.RepoID(), nowMs)
 	return fmt.Sprintf(
 		"🦉 <b>Nightwatch Status</b> · %s\n\n"+
 			"<b>Repo:</b> <code>%s</code> (<code>%s</code>)\n"+
@@ -145,16 +213,71 @@ func (s *Supervisor) FormatCircuitsHTML() string {
 }
 
 func (s *Supervisor) ResetAllCircuits() error {
-	return s.store.ResetCircuit(s.cfg.RepoID(), "", time.Now().UnixMilli())
+	nowMs := time.Now().UnixMilli()
+	if len(s.cfg.Repos) > 0 {
+		for _, r := range s.cfg.EffectiveRepos() {
+			if err := s.store.ResetCircuit(r.RepoID(), "", nowMs); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return s.store.ResetCircuit(s.cfg.RepoID(), "", nowMs)
+}
+
+func (s *Supervisor) repoNamesList() string {
+	eff := s.cfg.EffectiveRepos()
+	names := make([]string, 0, len(eff))
+	for _, r := range eff {
+		names = append(names, r.Name)
+	}
+	return strings.Join(names, ", ")
 }
 
 func (s *Supervisor) TriggerFromTelegram(ctx context.Context, actor, prompt string) (string, error) {
+	trimmed := strings.TrimSpace(prompt)
+	eff := s.cfg.EffectiveRepos()
+	if len(eff) == 0 {
+		return "", errors.New("no enabled repository configured")
+	}
+	var target config.RepoTargetConfig
+	body := trimmed
+	if strings.HasPrefix(trimmed, "@") {
+		token := strings.TrimPrefix(trimmed, "@")
+		repoName := token
+		rest := ""
+		if idx := strings.IndexAny(token, " \t\n:"); idx >= 0 {
+			repoName = token[:idx]
+			rest = strings.TrimSpace(strings.TrimLeft(token[idx:], " \t\n:"))
+		}
+		r, ok := s.cfg.RepoByName(repoName)
+		if !ok {
+			r, ok = s.cfg.RepoByID(repoName)
+		}
+		if !ok {
+			r, ok = s.cfg.RepoBySlug(repoName)
+		}
+		if !ok {
+			return fmt.Sprintf("❌ Unknown repository <code>%s</code>. Available: %s", html.EscapeString(repoName), html.EscapeString(s.repoNamesList())), nil
+		}
+		target = r
+		body = rest
+		if body == "" {
+			return "❌ Empty task prompt after <code>@<repo></code> prefix.", nil
+		}
+	} else if len(eff) == 1 {
+		target = eff[0]
+	} else {
+		return fmt.Sprintf("❌ Multiple repositories configured — use <code>/emit @&lt;repo&gt; &lt;task&gt;</code>. Available: %s", html.EscapeString(s.repoNamesList())), nil
+	}
 	out, err := s.SubmitEventWithProvider(ctx, "telegram_cmd", ingest.TriggerEvent{
 		SourceKind: "manual_task",
-		Branch:     s.cfg.Repo.DefaultBranch,
+		RepoID:     target.RepoID(),
+		RepoRoot:   target.Path,
+		Branch:     target.DefaultBranch,
 		Actor:      actor,
-		Title:      prompt,
-		RawLog:     prompt,
+		Title:      body,
+		RawLog:     body,
 	})
 	if err != nil {
 		return "", err
