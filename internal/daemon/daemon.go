@@ -8,6 +8,7 @@ import (
 	"html"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,6 +45,12 @@ type Supervisor struct {
 	mu          sync.Mutex
 	cancels     map[string]context.CancelFunc
 	recoverOnce sync.Once
+
+	reviewersMu sync.Mutex
+	reviewers   map[string]agent.Reviewer
+
+	tgHTTPOnce   sync.Once
+	tgHTTPClient *http.Client
 }
 
 func NewSupervisor(cfg config.Config, st *store.Store, wt *worktree.Manager, eng agent.Engine, channels []delivery.Channel) (*Supervisor, error) {
@@ -80,6 +87,7 @@ func NewSupervisor(cfg config.Config, st *store.Store, wt *worktree.Manager, eng
 		channels:    channels,
 		bootUUID:    store.NewID("boot"),
 		cancels:     make(map[string]context.CancelFunc),
+		reviewers:   make(map[string]agent.Reviewer),
 	}, nil
 }
 
@@ -116,16 +124,75 @@ func (s *Supervisor) SetAutonomyMode(mode string) error {
 	return s.store.SetMeta("autonomy_mode", m, time.Now().UnixMilli())
 }
 
-// BootRecover performs startup orphan Run recovery (via boot_uuid) and reconciles any zombie git worktrees.
+// BootRecover performs startup orphan Run recovery (via boot_uuid) and reconciles any zombie git worktrees for every effective repo.
 func (s *Supervisor) BootRecover(ctx context.Context) error {
 	if _, _, err := s.store.RecoverOrphans(s.bootUUID, time.Now().UnixMilli()); err != nil {
 		return fmt.Errorf("recover orphan runs: %w", err)
 	}
-	activeIDs, err := s.store.ActiveRunIDs(s.cfg.RepoID())
-	if err == nil {
-		_, _ = s.worktree.ReconcileOrphans(ctx, s.cfg.Repo.Path, s.cfg.WorktreesRoot(), activeIDs)
+	if _, err := s.store.RecoverOrphanPRWorkflows(s.bootUUID, time.Now().UnixMilli()); err != nil {
+		return fmt.Errorf("recover orphan pr workflows: %w", err)
+	}
+	for _, repo := range s.cfg.EffectiveRepos() {
+		repoID := repo.RepoID()
+		activeIDs, err := s.store.ActiveRunIDs(repoID)
+		if err != nil {
+			continue
+		}
+		_, _ = s.worktree.ReconcileOrphans(ctx, repo.Path, s.cfg.WorktreesRootFor(repoID), activeIDs)
 	}
 	return nil
+}
+
+// configForRepo resolves the effective single-repo runtime config for repoID (merging per-repo overrides).
+// A non-empty repoID that is not an enabled repository is an explicit error: never fall back to the first repo.
+func (s *Supervisor) configForRepo(repoID string) (config.Config, error) {
+	if strings.TrimSpace(repoID) != "" {
+		return s.cfg.RuntimeConfigForRepo(repoID)
+	}
+	if !s.cfg.IsMultiRepo() {
+		return s.cfg.RuntimeConfigForRepo(s.cfg.RepoID())
+	}
+	return config.Config{}, errors.New("repo_id is required to resolve per-repo runtime config in multi-repo mode")
+}
+
+// resolveRepoForEvent routes an inbound event to its owning repository: ev.RepoID -> ev.RepoRoot -> RemoteRepo slug.
+// Explicit repository identifiers that do not match an enabled repo are rejected (never fall back to eff[0]).
+// Only an event carrying no repository identifier in true v0.1 single-repo mode falls back to the sole repo.
+func (s *Supervisor) resolveRepoForEvent(ev ingest.TriggerEvent) (config.RepoTargetConfig, error) {
+	eff := s.cfg.EffectiveRepos()
+	if len(eff) == 0 {
+		return config.RepoTargetConfig{}, errors.New("no enabled repository configured")
+	}
+	explicitID := strings.TrimSpace(ev.RepoID)
+	explicitRoot := strings.TrimSpace(ev.RepoRoot)
+	if explicitID != "" {
+		if r, ok := s.cfg.RepoByID(explicitID); ok {
+			return r, nil
+		}
+		if r, ok := s.cfg.RepoBySlug(explicitID); ok {
+			return r, nil
+		}
+		if r, ok := s.cfg.RepoByName(explicitID); ok {
+			return r, nil
+		}
+		return config.RepoTargetConfig{}, fmt.Errorf("unknown or disabled repository repo_id=%q", explicitID)
+	}
+	if explicitRoot != "" {
+		cleaned := filepath.Clean(explicitRoot)
+		for _, r := range eff {
+			if filepath.Clean(r.Path) == cleaned {
+				return r, nil
+			}
+		}
+		if r, ok := s.cfg.RepoBySlug(explicitRoot); ok {
+			return r, nil
+		}
+		return config.RepoTargetConfig{}, fmt.Errorf("unknown or disabled repository repo_root=%q", explicitRoot)
+	}
+	if !s.cfg.IsMultiRepo() && len(eff) == 1 {
+		return eff[0], nil
+	}
+	return config.RepoTargetConfig{}, fmt.Errorf("unable to route event to a monitored repository (repo_id=%q repo_root=%q); specify a valid --repo or @<repo>", ev.RepoID, ev.RepoRoot)
 }
 
 // SubmitEvent submits a CLI or programmatic TriggerEvent into the 5-Layer Anti-Loop Funnel & Debounce pipeline.
@@ -137,14 +204,14 @@ func (s *Supervisor) SubmitEventWithProvider(_ context.Context, provider string,
 	if ev.EventID == "" {
 		ev.EventID = store.NewID("evt")
 	}
-	if ev.RepoID == "" {
-		ev.RepoID = s.cfg.RepoID()
+	targetRepo, err := s.resolveRepoForEvent(ev)
+	if err != nil {
+		return SubmitOutcome{}, err
 	}
-	if ev.RepoRoot == "" {
-		ev.RepoRoot = s.cfg.Repo.Path
-	}
+	ev.RepoID = targetRepo.RepoID()
+	ev.RepoRoot = targetRepo.Path
 	if ev.Branch == "" {
-		ev.Branch = s.cfg.Repo.DefaultBranch
+		ev.Branch = targetRepo.DefaultBranch
 	}
 	if ev.ReceivedAtMs <= 0 {
 		ev.ReceivedAtMs = time.Now().UnixMilli()
@@ -153,12 +220,12 @@ func (s *Supervisor) SubmitEventWithProvider(_ context.Context, provider string,
 	// Enrich missing CommitSHA / CommitMessage from local git so L2/L3/L4 anti-loop catches
 	// Nightwatch-authored commits even when emitted by LogTailWatcher, HealthProbeWatcher, or check_run.
 	if strings.TrimSpace(ev.CommitSHA) == "" && s.worktree != nil {
-		if headSHA, hErr := s.worktree.ResolveHeadSHA(context.Background(), s.cfg.Repo.Path, ev.Branch); hErr == nil && headSHA != "" {
+		if headSHA, hErr := s.worktree.ResolveHeadSHA(context.Background(), targetRepo.Path, ev.Branch); hErr == nil && headSHA != "" {
 			ev.CommitSHA = headSHA
 		}
 	}
 	if strings.TrimSpace(ev.CommitSHA) != "" && strings.TrimSpace(ev.CommitMessage) == "" && s.worktree != nil {
-		if author, msg, mErr := s.worktree.ReadCommitMeta(context.Background(), s.cfg.Repo.Path, ev.CommitSHA); mErr == nil {
+		if author, msg, mErr := s.worktree.ReadCommitMeta(context.Background(), targetRepo.Path, ev.CommitSHA); mErr == nil {
 			ev.CommitMessage = msg
 			if author != "" && (strings.TrimSpace(ev.Actor) == "" || strings.HasPrefix(ev.Actor, "system:")) {
 				if strings.Contains(strings.ToLower(author), "nightwatch") || strings.HasSuffix(strings.ToLower(author), "[bot]") {
@@ -234,25 +301,46 @@ func (s *Supervisor) Tick(ctx context.Context, nowMs int64, forceFlushAll bool) 
 		flushTime = nowMs + s.cfg.Debounce.MaxWaitMs + 1000
 	}
 
-	defaultSHA, _ := s.worktree.ResolveHeadSHA(ctx, s.cfg.Repo.Path, s.cfg.Repo.DefaultBranch)
-	flushed, err := s.store.FlushDueBuckets(flushTime, defaultSHA, 3)
+	headSHAByRepo := make(map[string]string)
+	for _, repo := range s.cfg.EffectiveRepos() {
+		if sha, shaErr := s.worktree.ResolveHeadSHA(ctx, repo.Path, repo.DefaultBranch); shaErr == nil && sha != "" {
+			headSHAByRepo[repo.RepoID()] = sha
+		}
+	}
+	flushed, err := s.store.FlushDueBucketsForRepos(flushTime, headSHAByRepo, 3)
 	if err != nil {
 		return 0, err
 	}
 	s.cancelSupersededRuns(flushed.SupersededRunIDs)
-	for _, skippedFP := range flushed.CircuitSkippedFPs {
+	for _, skip := range flushed.CircuitSkipped {
 		_ = s.store.RecordIngestAudit(store.IngestAuditEntry{
 			EventID:          store.NewID("cb"),
 			Provider:         "circuit_breaker",
 			SourceKind:       "scheduler",
-			RepoID:           s.cfg.RepoID(),
-			Branch:           s.cfg.Repo.DefaultBranch,
-			FaultFingerprint: skippedFP,
+			RepoID:           skip.RepoID,
+			Branch:           skip.Branch,
+			FaultFingerprint: skip.Fingerprint,
 			Verdict:          "DROPPED",
 			Reason:           "FINGERPRINT_CIRCUIT_OPEN",
 			Detail:           "skipped run while per-fingerprint circuit is OPEN",
 			CreatedAtMs:      nowMs,
 		})
+	}
+	if len(flushed.CircuitSkipped) == 0 {
+		for _, skippedFP := range flushed.CircuitSkippedFPs {
+			_ = s.store.RecordIngestAudit(store.IngestAuditEntry{
+				EventID:          store.NewID("cb"),
+				Provider:         "circuit_breaker",
+				SourceKind:       "scheduler",
+				RepoID:           s.cfg.RepoID(),
+				Branch:           s.cfg.Repo.DefaultBranch,
+				FaultFingerprint: skippedFP,
+				Verdict:          "DROPPED",
+				Reason:           "FINGERPRINT_CIRCUIT_OPEN",
+				Detail:           "skipped run while per-fingerprint circuit is OPEN",
+				CreatedAtMs:      nowMs,
+			})
+		}
 	}
 
 	_, _, _ = s.store.RecoverOrphans("", nowMs)
@@ -322,6 +410,7 @@ func (s *Supervisor) RunDaemon(ctx context.Context) error {
 			AllowedUserIDs: s.cfg.Delivery.Telegram.AllowedUserIDs,
 			APIBaseURL:     s.cfg.Delivery.Telegram.APIBaseURL,
 			PollTimeoutSec: s.cfg.Delivery.Telegram.PollTimeoutSec,
+			Client:         s.telegramPollerHTTPClient(),
 			Channel:        s.telegramChannel(),
 			Callbacks:      s,
 			LoadOffset: func() int64 {
@@ -402,6 +491,9 @@ func (s *Supervisor) RunDaemon(ctx context.Context) error {
 				_ = srv.Shutdown(shutCtx)
 				cancel()
 			}
+			if client := s.cachedTelegramHTTPClient(); client != nil {
+				client.CloseIdleConnections()
+			}
 			return nil
 		case srvErr := <-errCh:
 			return srvErr
@@ -433,6 +525,10 @@ func makePlan(worktreeSt, baselineSt, agentSt, gateSt, cardSt string) []store.Pl
 }
 
 func (s *Supervisor) executeClaimedRun(parentCtx context.Context, run *store.Run) error {
+	rc, err := s.configForRepo(run.RepoID)
+	if err != nil {
+		return err
+	}
 	wallTimeout := time.Duration(s.cfg.Budget.RunWallTimeoutSec) * time.Second
 	if wallTimeout <= 0 {
 		wallTimeout = 10 * time.Minute
@@ -477,10 +573,10 @@ func (s *Supervisor) executeClaimedRun(parentCtx context.Context, run *store.Run
 		fmt.Sprintf("branch=%s base=%s coalesced=%dx", run.Branch, run.BaseCommitSHA, run.CoalescedCount),
 		makePlan("in_progress", "pending", "pending", "pending", "pending"))
 
-	hostCfgCopy := s.cfg
+	hostCfgCopy := rc
 	hostCfgCopy.Daemon.AutonomyMode = s.EffectiveAutonomyMode()
 	var matchedPB *playbook.Playbook
-	if pbs, pbErr := playbook.LoadDir(s.cfg.Repo.Path, s.cfg.Repo.PlaybooksDir); pbErr == nil && len(pbs) > 0 {
+	if pbs, pbErr := playbook.LoadDir(rc.Repo.Path, rc.Repo.PlaybooksDir); pbErr == nil && len(pbs) > 0 {
 		sampleLog := ""
 		if len(run.Samples) > 0 {
 			sampleLog = run.Samples[0].Log
@@ -503,13 +599,13 @@ func (s *Supervisor) executeClaimedRun(parentCtx context.Context, run *store.Run
 
 	isRefine := strings.TrimSpace(run.RefineFeedback) != ""
 	ws, err := s.worktree.Prepare(runCtx, worktree.PrepareSpec{
-		RepoPath:       s.cfg.Repo.Path,
-		WorktreesRoot:  s.cfg.WorktreesRoot(),
+		RepoPath:       rc.Repo.Path,
+		WorktreesRoot:  rc.WorktreesRoot(),
 		RunID:          run.RunID,
 		Branch:         run.Branch,
 		BaseCommitSHA:  run.BaseCommitSHA,
-		SetupCmd:       s.cfg.Worktree.SetupCmd,
-		PassthroughEnv: s.cfg.Worktree.PassthroughEnv,
+		SetupCmd:       rc.Worktree.SetupCmd,
+		PassthroughEnv: rc.Worktree.PassthroughEnv,
 		ReuseIfPresent: isRefine,
 	})
 	if err != nil {
@@ -523,25 +619,25 @@ func (s *Supervisor) executeClaimedRun(parentCtx context.Context, run *store.Run
 	}
 
 	if strings.TrimSpace(eff.PreCommand) != "" && !isRefine {
-		preRes, _ := worktree.ExecInProcessGroup(runCtx, ws.WorktreePath, worktree.IsolatedEnv(os.Environ(), ws.TmpDir, nil, s.cfg.Worktree.PassthroughEnv...), eff.PreCommand)
+		preRes, _ := worktree.ExecInProcessGroup(runCtx, ws.WorktreePath, worktree.IsolatedEnv(os.Environ(), ws.TmpDir, nil, rc.Worktree.PassthroughEnv...), eff.PreCommand)
 		if preRes.ExitCode != 0 {
 			s.recordActivity(run.RunID, "response", "Playbook pre_command returned non-zero (skipped LLM at $0)", gate.ScrubSecrets(preRes.Combined, s.collectExplicitSecrets()),
 				makePlan("completed", "completed", "canceled", "canceled", "canceled"))
 			tgProg.FinishWithText(context.Background(), "⏭ <b>Playbook Pre-Command Skipped</b> ($0 LLM spend)")
 			stopHeartbeat()
 			_ = s.store.SetRunStatusFenced(run.RunID, run.FencingToken, store.RunFlakySkipped, ws.WorktreePath, "", "playbook pre_command skipped", time.Now().UnixMilli())
-			_ = s.worktree.Teardown(context.Background(), s.cfg.Repo.Path, run.RunID, ws.WorktreePath, true)
+			_ = s.worktree.Teardown(context.Background(), rc.Repo.Path, run.RunID, ws.WorktreePath, true)
 			return nil
 		}
 	}
 
 	baselineFailed := false
-	if s.cfg.Gate.BaselineCheck && !isRefine {
+	if rc.Gate.BaselineCheck && !isRefine {
 		tgProg.Update(runCtx, "Running baseline Flake Shield check ("+eff.VerifyCmd+")...")
 		s.recordActivity(run.RunID, "action", "Running Pre-Agent Baseline Reproduction Check", eff.VerifyCmd,
 			makePlan("completed", "in_progress", "pending", "pending", "pending"))
-		baseCtx, baseCancel := context.WithTimeout(runCtx, time.Duration(s.cfg.Gate.TimeoutSec)*time.Second)
-		baseRes, _ := worktree.ExecInProcessGroup(baseCtx, ws.WorktreePath, worktree.IsolatedEnv(os.Environ(), ws.TmpDir, nil, s.cfg.Worktree.PassthroughEnv...), eff.VerifyCmd)
+		baseCtx, baseCancel := context.WithTimeout(runCtx, time.Duration(rc.Gate.TimeoutSec)*time.Second)
+		baseRes, _ := worktree.ExecInProcessGroup(baseCtx, ws.WorktreePath, worktree.IsolatedEnv(os.Environ(), ws.TmpDir, nil, rc.Worktree.PassthroughEnv...), eff.VerifyCmd)
 		baseCancel()
 		if baseRes.ExitCode == 0 {
 			s.recordActivity(run.RunID, "response", "Flake Shield: baseline already passes verification gate ($0 LLM spent)",
@@ -562,7 +658,7 @@ func (s *Supervisor) executeClaimedRun(parentCtx context.Context, run *store.Run
 				Detail:           "baseline verify_cmd exited 0 without edits ($0 LLM spend)",
 				CreatedAtMs:      time.Now().UnixMilli(),
 			})
-			_ = s.worktree.Teardown(context.Background(), s.cfg.Repo.Path, run.RunID, ws.WorktreePath, true)
+			_ = s.worktree.Teardown(context.Background(), rc.Repo.Path, run.RunID, ws.WorktreePath, true)
 			return nil
 		}
 		baselineFailed = true
@@ -576,17 +672,17 @@ func (s *Supervisor) executeClaimedRun(parentCtx context.Context, run *store.Run
 		MaxDailyCostMicros:   config.USDToMicros(s.cfg.Budget.MaxDailyCostUSD),
 	}
 	verifyRepeats := 1
-	if eff.AutonomyMode == "autopilot" && s.cfg.Autopilot.VerifyRepeats > 1 {
-		verifyRepeats = s.cfg.Autopilot.VerifyRepeats
+	if eff.AutonomyMode == "autopilot" && rc.Autopilot.VerifyRepeats > 1 {
+		verifyRepeats = rc.Autopilot.VerifyRepeats
 	}
 	gateLimits := gate.Limits{
 		VerifyCmd:       eff.VerifyCmd,
-		Timeout:         time.Duration(s.cfg.Gate.TimeoutSec) * time.Second,
+		Timeout:         time.Duration(rc.Gate.TimeoutSec) * time.Second,
 		MaxChangedFiles: eff.MaxChangedFiles,
 		MaxChangedLines: eff.MaxChangedLines,
-		ProtectedPaths:  s.cfg.Gate.ProtectedPaths,
+		ProtectedPaths:  rc.Gate.ProtectedPaths,
 		ExplicitSecrets: s.collectExplicitSecrets(),
-		PassthroughEnv:  s.cfg.Worktree.PassthroughEnv,
+		PassthroughEnv:  rc.Worktree.PassthroughEnv,
 		VerifyRepeats:   verifyRepeats,
 	}
 
@@ -673,7 +769,7 @@ func (s *Supervisor) executeClaimedRun(parentCtx context.Context, run *store.Run
 				PriorGateFeedback:    priorGateFeedback,
 				HumanRefineFeedback:  run.RefineFeedback,
 				VerifyCmd:            eff.VerifyCmd,
-				ProtectedPaths:       s.cfg.Gate.ProtectedPaths,
+				ProtectedPaths:       rc.Gate.ProtectedPaths,
 				ReadOnly:             eff.AutonomyMode == "diagnose",
 			})
 			lastPropose = propRes
@@ -769,8 +865,8 @@ func (s *Supervisor) executeClaimedRun(parentCtx context.Context, run *store.Run
 			// Optional independent read-only Adversarial Diff Review in autopilot mode:
 			// charged against budget; if critic rejects and attempts remain, reset worktree & auto-iterate!
 			var reviewVerdict policy.ReviewVerdict
-			if eff.AutonomyMode == "autopilot" && s.cfg.Autopilot.ReviewerEnabled {
-				if rev := s.getReviewer(); rev != nil {
+			if eff.AutonomyMode == "autopilot" && rc.Autopilot.ReviewerEnabled {
+				if rev := s.getReviewerForRepo(rc); rev != nil {
 					if bErr := s.store.CheckAndChargeBudget(run.RunID, run.FencingToken, 1, 0, estCostMicros, budgetLimits, time.Now().UnixMilli()); bErr != nil {
 						reviewVerdict = policy.ReviewVerdict{Evaluated: true, Approved: false, Engine: rev.Name(), Reason: "budget exceeded before adversarial review: " + bErr.Error()}
 					} else {
@@ -793,7 +889,7 @@ func (s *Supervisor) executeClaimedRun(parentCtx context.Context, run *store.Run
 							rv = policy.ReviewVerdict{Evaluated: true, Approved: false, Engine: rev.Name(), Reason: rvErr.Error()}
 						}
 						reviewVerdict = rv
-						minConf := s.cfg.Autopilot.MinReviewConfidence
+						minConf := rc.Autopilot.MinReviewConfidence
 						if minConf <= 0 {
 							minConf = 75
 						}
@@ -858,7 +954,7 @@ func (s *Supervisor) executeClaimedRun(parentCtx context.Context, run *store.Run
 			// Uses a fresh timeout context derived from parentCtx (isolated from the stopped lease heartbeat).
 			if eff.AutonomyMode == "autopilot" && card.CardKind == store.CardVerifiedReady {
 				apCtx, apCancel := context.WithTimeout(parentCtx, wallTimeout)
-				handled, escReason, apErr := s.tryAutopilotZeroTouchLand(apCtx, run, card, gateRep, snap, baselineFailed, reviewVerdict, eff, tgProg)
+				handled, escReason, apErr := s.tryAutopilotZeroTouchLand(apCtx, run, card, gateRep, snap, baselineFailed, reviewVerdict, eff, rc, tgProg)
 				apCancel()
 				if apErr != nil {
 					return apErr
@@ -964,8 +1060,12 @@ func (s *Supervisor) PreviewCardApply(ctx context.Context, cardIDOrPrefix string
 	if err != nil {
 		return worktree.ApplyPreview{}, err
 	}
+	rc, err := s.configForRepo(card.RepoID)
+	if err != nil {
+		return worktree.ApplyPreview{}, err
+	}
 	return s.worktree.PreviewApplyZeroTouch(ctx, worktree.ApplySpec{
-		RepoPath:       s.cfg.Repo.Path,
+		RepoPath:       rc.Repo.Path,
 		TargetBranch:   card.Branch,
 		BaseCommitSHA:  card.BaseCommitSHA,
 		PatchCommitSHA: card.PatchCommitSHA,
@@ -993,6 +1093,15 @@ func (s *Supervisor) applyCardInternal(ctx context.Context, cardIDOrPrefix strin
 		_ = s.store.RevertCardApplyOnError(applyingCard.CardID, err.Error(), time.Now().UnixMilli())
 		return store.DecisionCard{}, worktree.ApplyResult{}, err
 	}
+	repoID := applyingCard.RepoID
+	if strings.TrimSpace(repoID) == "" {
+		repoID = run.RepoID
+	}
+	rc, err := s.configForRepo(repoID)
+	if err != nil {
+		_ = s.store.RevertCardApplyOnError(applyingCard.CardID, err.Error(), time.Now().UnixMilli())
+		return store.DecisionCard{}, worktree.ApplyResult{}, err
+	}
 
 	patchSHA := applyingCard.PatchCommitSHA
 	if strings.TrimSpace(overridePatchSHA) != "" {
@@ -1000,7 +1109,7 @@ func (s *Supervisor) applyCardInternal(ctx context.Context, cardIDOrPrefix strin
 	}
 
 	applyRes, err := s.worktree.ApplyZeroTouch(ctx, worktree.ApplySpec{
-		RepoPath:          s.cfg.Repo.Path,
+		RepoPath:          rc.Repo.Path,
 		TargetBranch:      applyingCard.Branch,
 		BaseCommitSHA:     applyingCard.BaseCommitSHA,
 		ExpectedTargetSHA: expectedTargetSHA,
@@ -1019,7 +1128,7 @@ func (s *Supervisor) applyCardInternal(ctx context.Context, cardIDOrPrefix strin
 	// Use applyRes.PreApplyRefSHA captured INSIDE worktree.Manager.lockRepo (prevents concurrent-commit rollback wipe!)
 	_ = s.store.RecordApplyUndo(store.ApplyUndoRecord{
 		CardID:           applyingCard.CardID,
-		RepoPath:         s.cfg.Repo.Path,
+		RepoPath:         rc.Repo.Path,
 		TargetBranch:     applyingCard.Branch,
 		PreApplyRefSHA:   applyRes.PreApplyRefSHA,
 		AppliedCommitSHA: applyRes.AppliedCommit,
@@ -1039,7 +1148,7 @@ func (s *Supervisor) applyCardInternal(ctx context.Context, cardIDOrPrefix strin
 		return store.DecisionCard{}, applyRes, err
 	}
 
-	_ = s.worktree.Teardown(ctx, s.cfg.Repo.Path, applyingCard.RunID, applyingCard.WorktreePath, true)
+	_ = s.worktree.Teardown(ctx, rc.Repo.Path, applyingCard.RunID, applyingCard.WorktreePath, true)
 	if !suppressNotify {
 		// Skip duplicating Telegram message if the user already triggered Approve inside Telegram (poller edits in-place!)
 		s.deliverCardIdempotent(ctx, finalCard, strings.HasPrefix(actor, "telegram:"))
@@ -1080,7 +1189,11 @@ func (s *Supervisor) RejectCard(ctx context.Context, cardIDOrPrefix string, expe
 	if err != nil {
 		return store.DecisionCard{}, err
 	}
-	_ = s.worktree.Teardown(ctx, s.cfg.Repo.Path, rejected.RunID, rejected.WorktreePath, true)
+	rc, err := s.configForRepo(rejected.RepoID)
+	if err != nil {
+		return store.DecisionCard{}, err
+	}
+	_ = s.worktree.Teardown(ctx, rc.Repo.Path, rejected.RunID, rejected.WorktreePath, true)
 	s.deliverCardIdempotent(ctx, rejected, strings.HasPrefix(actor, "telegram:"))
 	return rejected, nil
 }
@@ -1099,7 +1212,11 @@ func (s *Supervisor) CancelRun(ctx context.Context, runID, reason string) error 
 		return err
 	}
 	if run, err := s.store.GetRun(runID); err == nil && run.WorktreePath != "" {
-		_ = s.worktree.Teardown(ctx, s.cfg.Repo.Path, run.RunID, run.WorktreePath, true)
+		rc, rcErr := s.configForRepo(run.RepoID)
+		if rcErr != nil {
+			return rcErr
+		}
+		_ = s.worktree.Teardown(ctx, rc.Repo.Path, run.RunID, run.WorktreePath, true)
 	}
 	s.recordActivity(runID, "error", "Run canceled by user (-PGID)", reason,
 		makePlan("canceled", "canceled", "canceled", "canceled", "canceled"))
@@ -1120,13 +1237,17 @@ func (s *Supervisor) TakeoverCard(ctx context.Context, cardIDOrPrefix string) (s
 	if card.PatchCommitSHA != "" {
 		targetSHA = card.PatchCommitSHA
 	}
+	rc, err := s.configForRepo(card.RepoID)
+	if err != nil {
+		return "", err
+	}
 	ws, err := s.worktree.Prepare(ctx, worktree.PrepareSpec{
-		RepoPath:      s.cfg.Repo.Path,
-		WorktreesRoot: s.cfg.WorktreesRoot(),
+		RepoPath:      rc.Repo.Path,
+		WorktreesRoot: rc.WorktreesRoot(),
 		RunID:         card.RunID,
 		Branch:        card.Branch,
 		BaseCommitSHA: targetSHA,
-		SetupCmd:      s.cfg.Worktree.SetupCmd,
+		SetupCmd:      rc.Worktree.SetupCmd,
 	})
 	if err != nil {
 		return "", err

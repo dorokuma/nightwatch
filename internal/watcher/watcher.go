@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -34,67 +35,105 @@ type Watcher interface {
 	PollOnce(ctx context.Context) (emitted int, err error)
 }
 
-// BuildFromConfig instantiates all enabled proactive watchers from nightwatch.toml.
+// BuildFromConfig instantiates all enabled proactive watchers for every enabled repository.
 func BuildFromConfig(cfg config.Config, wt *worktree.Manager, cursors CursorStore, emit EventEmitter) []Watcher {
 	var out []Watcher
-	if cfg.Watchers.HealthProbe.Enabled {
-		cmd := strings.TrimSpace(cfg.Watchers.HealthProbe.Command)
-		if cmd == "" {
-			cmd = cfg.Gate.VerifyCmd
+	for _, repo := range cfg.EffectiveRepos() {
+		repoID := repo.RepoID()
+		rc := cfg
+		if effCfg, err := cfg.RuntimeConfigForRepo(repoID); err == nil {
+			rc = effCfg
 		}
-		branch := strings.TrimSpace(cfg.Watchers.HealthProbe.Branch)
-		if branch == "" {
-			branch = cfg.Repo.DefaultBranch
-		}
-		out = append(out, &HealthProbeWatcher{
-			RepoID:           cfg.RepoID(),
-			RepoPath:         cfg.Repo.Path,
-			WorktreesRoot:    cfg.WorktreesRoot(),
-			Branch:           branch,
-			SetupCmd:         cfg.Worktree.SetupCmd,
-			Command:          cmd,
-			PassthroughEnv:   cfg.Worktree.PassthroughEnv,
-			OnlyOnHeadChange: cfg.Watchers.HealthProbe.OnlyOnHeadChange,
-			IntervalDur:      time.Duration(cfg.Watchers.HealthProbe.IntervalSec) * time.Second,
-			Timeout:          time.Duration(cfg.Gate.TimeoutSec) * time.Second,
-			Worktree:         wt,
-			Cursors:          cursors,
-			Emit:             emit,
-		})
-	}
-	if cfg.Watchers.LogTail.Enabled && len(cfg.Watchers.LogTail.Paths) > 0 {
-		branch := strings.TrimSpace(cfg.Watchers.LogTail.Branch)
-		if branch == "" {
-			branch = cfg.Repo.DefaultBranch
-		}
-		out = append(out, &LogTailWatcher{
-			RepoID:       cfg.RepoID(),
-			RepoPath:     cfg.Repo.Path,
-			Branch:       branch,
-			Paths:        cfg.Watchers.LogTail.Paths,
-			ErrorPattern: cfg.Watchers.LogTail.ErrorPattern,
-			IntervalDur:  time.Duration(cfg.Watchers.LogTail.IntervalSec) * time.Second,
-			Cursors:      cursors,
-			Emit:         emit,
-		})
-	}
-	if cfg.Watchers.GitHubActions.Enabled {
-		repoSlug := strings.TrimSpace(cfg.Watchers.GitHubActions.Repo)
-		if repoSlug == "" {
-			repoSlug = strings.TrimSpace(cfg.Repo.RemoteRepo)
-		}
-		if repoSlug != "" {
-			out = append(out, &GitHubActionsPoller{
-				RepoID:      cfg.RepoID(),
-				RepoPath:    cfg.Repo.Path,
-				RepoSlug:    repoSlug,
-				Branch:      strings.TrimSpace(cfg.Watchers.GitHubActions.Branch),
-				Token:       strings.TrimSpace(cfg.Watchers.GitHubActions.Token),
-				APIBaseURL:  strings.TrimSpace(cfg.Watchers.GitHubActions.APIBaseURL),
-				IntervalDur: time.Duration(cfg.Watchers.GitHubActions.IntervalSec) * time.Second,
-				Cursors:     cursors,
-				Emit:        emit,
+		wcfg := rc.Watchers
+		worktreesRoot := cfg.WorktreesRootFor(repoID)
+
+		if wcfg.HealthProbe.Enabled {
+			cmd := strings.TrimSpace(wcfg.HealthProbe.Command)
+			if cmd == "" {
+				cmd = rc.Gate.VerifyCmd
+			}
+			branch := strings.TrimSpace(wcfg.HealthProbe.Branch)
+			if branch == "" {
+				branch = repo.DefaultBranch
+			}
+			out = append(out, &HealthProbeWatcher{
+				RepoID:           repoID,
+				RepoPath:         repo.Path,
+				WorktreesRoot:    worktreesRoot,
+				Branch:           branch,
+				SetupCmd:         rc.Worktree.SetupCmd,
+				Command:          cmd,
+				PassthroughEnv:   rc.Worktree.PassthroughEnv,
+				OnlyOnHeadChange: wcfg.HealthProbe.OnlyOnHeadChange,
+				IntervalDur:      time.Duration(wcfg.HealthProbe.IntervalSec) * time.Second,
+				Timeout:          time.Duration(rc.Gate.TimeoutSec) * time.Second,
+				Worktree:         wt,
+				Cursors:          cursors,
+				Emit:             emit,
 			})
+		}
+		if wcfg.LogTail.Enabled && len(wcfg.LogTail.Paths) > 0 && (!cfg.IsMultiRepo() || (repo.Watchers != nil && len(repo.Watchers.LogTail.Paths) > 0)) {
+			branch := strings.TrimSpace(wcfg.LogTail.Branch)
+			if branch == "" {
+				branch = repo.DefaultBranch
+			}
+			rawPaths := make([]string, 0, len(wcfg.LogTail.Paths))
+			paths := make([]string, 0, len(wcfg.LogTail.Paths))
+			for _, p := range wcfg.LogTail.Paths {
+				rawPaths = append(rawPaths, p)
+				if !filepath.IsAbs(p) {
+					p = filepath.Join(repo.Path, p)
+				}
+				paths = append(paths, p)
+			}
+			out = append(out, &LogTailWatcher{
+				RepoID:            repoID,
+				RepoPath:          repo.Path,
+				Branch:            branch,
+				Paths:             paths,
+				RawPaths:          rawPaths,
+				ErrorPattern:      wcfg.LogTail.ErrorPattern,
+				IntervalDur:       time.Duration(wcfg.LogTail.IntervalSec) * time.Second,
+				AllowLegacyCursor: !cfg.IsMultiRepo(),
+				Cursors:           cursors,
+				Emit:              emit,
+			})
+		}
+		if wcfg.GitHubActions.Enabled {
+			repoSlug := ""
+			switch {
+			case !cfg.IsMultiRepo():
+				repoSlug = strings.TrimSpace(wcfg.GitHubActions.Repo)
+				if repoSlug == "" {
+					repoSlug = strings.TrimSpace(repo.RemoteRepo)
+				}
+			case repo.Watchers != nil && strings.TrimSpace(repo.Watchers.GitHubActions.Repo) != "":
+				repoSlug = strings.TrimSpace(repo.Watchers.GitHubActions.Repo)
+			case strings.TrimSpace(cfg.Watchers.GitHubActions.Repo) == "":
+				repoSlug = strings.TrimSpace(repo.RemoteRepo)
+			default:
+				// Global github_actions.repo is a single target in multi-repo mode; never fan it out
+				// to unrelated repositories that did not explicitly override it.
+				remote := strings.TrimSpace(repo.RemoteRepo)
+				if remote != "" && strings.EqualFold(normalizeGitHubRepoSlug(remote), normalizeGitHubRepoSlug(cfg.Watchers.GitHubActions.Repo)) {
+					repoSlug = remote
+				}
+			}
+			repoSlug = normalizeGitHubRepoSlug(repoSlug)
+			if repoSlug != "" {
+				out = append(out, &GitHubActionsPoller{
+					RepoID:            repoID,
+					RepoPath:          repo.Path,
+					RepoSlug:          repoSlug,
+					Branch:            strings.TrimSpace(wcfg.GitHubActions.Branch),
+					Token:             strings.TrimSpace(wcfg.GitHubActions.Token),
+					APIBaseURL:        strings.TrimSpace(wcfg.GitHubActions.APIBaseURL),
+					IntervalDur:       time.Duration(wcfg.GitHubActions.IntervalSec) * time.Second,
+					AllowLegacyCursor: !cfg.IsMultiRepo(),
+					Cursors:           cursors,
+					Emit:              emit,
+				})
+			}
 		}
 	}
 	return out
@@ -205,14 +244,16 @@ func (w *HealthProbeWatcher) PollOnce(ctx context.Context) (int, error) {
 // --- 2. LogTailWatcher (Offset-Persisted Runtime Error Log Sensor) ---
 
 type LogTailWatcher struct {
-	RepoID       string
-	RepoPath     string
-	Branch       string
-	Paths        []string
-	ErrorPattern string
-	IntervalDur  time.Duration
-	Cursors      CursorStore
-	Emit         EventEmitter
+	RepoID            string
+	RepoPath          string
+	Branch            string
+	Paths             []string
+	RawPaths          []string // original configured path strings, parallel to Paths for v0.1 relative cursor migration
+	ErrorPattern      string
+	IntervalDur       time.Duration
+	AllowLegacyCursor bool // true only in v0.1 single-repo mode; multi-repo must not borrow old EOF cursors
+	Cursors           CursorStore
+	Emit              EventEmitter
 }
 
 func (w *LogTailWatcher) Name() string { return "log_tail" }
@@ -237,15 +278,23 @@ func (w *LogTailWatcher) PollOnce(ctx context.Context) (int, error) {
 	}
 
 	emitted := 0
-	for _, p := range w.Paths {
+	for i, p := range w.Paths {
 		info, statErr := os.Stat(p)
 		if statErr != nil || info.IsDir() {
 			continue
 		}
-		cursorKey := "watcher:log_tail:" + p
+		cursorKey := fmt.Sprintf("watcher:log_tail:%s:%s", w.RepoID, p)
 		var offset int64
 		if w.Cursors != nil {
-			if raw, ok := w.Cursors.GetWatcherCursor(cursorKey); ok {
+			raw, ok := w.Cursors.GetWatcherCursor(cursorKey)
+			if !ok && w.AllowLegacyCursor {
+				// Smooth zero-rescan migration from v0.1 single-repo cursor key `watcher:log_tail:<path>`.
+				raw, ok = w.Cursors.GetWatcherCursor("watcher:log_tail:" + p)
+				if !ok && i < len(w.RawPaths) && w.RawPaths[i] != "" && w.RawPaths[i] != p {
+					raw, ok = w.Cursors.GetWatcherCursor("watcher:log_tail:" + w.RawPaths[i])
+				}
+			}
+			if ok {
 				if parsed, pErr := strconv.ParseInt(raw, 10, 64); pErr == nil && parsed >= 0 {
 					offset = parsed
 				}
@@ -353,16 +402,17 @@ func firstNonEmptyLine(s string) string {
 // --- 3. GitHubActionsPoller (Zero-NAT Outbound CI Failure Poller) ---
 
 type GitHubActionsPoller struct {
-	RepoID      string
-	RepoPath    string
-	RepoSlug    string // "owner/repo"
-	Branch      string
-	Token       string
-	APIBaseURL  string
-	IntervalDur time.Duration
-	Client      *http.Client
-	Cursors     CursorStore
-	Emit        EventEmitter
+	RepoID            string
+	RepoPath          string
+	RepoSlug          string // "owner/repo"
+	Branch            string
+	Token             string
+	APIBaseURL        string
+	IntervalDur       time.Duration
+	AllowLegacyCursor bool // true only in v0.1 single-repo mode; multi-repo must not borrow old global cursors
+	Client            *http.Client
+	Cursors           CursorStore
+	Emit              EventEmitter
 }
 
 func (w *GitHubActionsPoller) Name() string { return "github_actions" }
@@ -431,11 +481,19 @@ func (w *GitHubActionsPoller) PollOnce(ctx context.Context) (int, error) {
 		return 0, err
 	}
 
-	cursorKey := "watcher:gh_actions:" + w.RepoSlug
+	legacyCursorKey := "watcher:gh_actions:" + w.RepoSlug
+	cursorKey := legacyCursorKey
+	if strings.TrimSpace(w.RepoID) != "" {
+		cursorKey = fmt.Sprintf("watcher:gh_actions:%s:%s", w.RepoID, w.RepoSlug)
+	}
 	seenIDs := make(map[int64]bool)
 	var seenOrder []int64
 	if w.Cursors != nil {
-		if raw, ok := w.Cursors.GetWatcherCursor(cursorKey); ok && raw != "" {
+		raw, ok := w.Cursors.GetWatcherCursor(cursorKey)
+		if !ok && w.AllowLegacyCursor && cursorKey != legacyCursorKey {
+			raw, ok = w.Cursors.GetWatcherCursor(legacyCursorKey)
+		}
+		if ok && raw != "" {
 			if err := json.Unmarshal([]byte(raw), &seenOrder); err == nil {
 				for _, id := range seenOrder {
 					seenIDs[id] = true
@@ -487,4 +545,32 @@ func (w *GitHubActionsPoller) PollOnce(ctx context.Context) (int, error) {
 		}
 	}
 	return emitted, nil
+}
+
+// normalizeGitHubRepoSlug strips protocol, host, trailing .git and surrounding slashes so
+// remote_repo URLs and owner/repo slugs compare identically (case-insensitively), while
+// preserving the original case for v0.1 single-repo legacy cursor key compatibility.
+func normalizeGitHubRepoSlug(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	if idx := strings.Index(s, "://"); idx >= 0 {
+		s = s[idx+3:]
+		if slash := strings.Index(s, "/"); slash >= 0 {
+			s = s[slash+1:]
+		} else {
+			s = ""
+		}
+	} else if strings.HasPrefix(s, "git@") {
+		s = strings.TrimPrefix(s, "git@")
+		if colon := strings.Index(s, ":"); colon >= 0 {
+			s = s[colon+1:]
+		}
+	}
+	s = strings.Trim(s, "/")
+	if len(s) >= 4 && strings.EqualFold(s[len(s)-4:], ".git") {
+		s = s[:len(s)-4]
+	}
+	return strings.Trim(s, "/")
 }

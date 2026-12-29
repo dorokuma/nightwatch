@@ -1,0 +1,1280 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+var (
+	// ErrPRWorkflowCASConflict is returned when ApplyPRDecisionCAS observes a rev or head SHA mismatch.
+	ErrPRWorkflowCASConflict = errors.New("pr workflow CAS conflict: rev or pr_head_sha changed")
+	// ErrPRWorkflowProtectedPathLocked is returned when a BLOCKED_PROTECTED_PATH workflow attempts
+	// any transition other than REJECTED or CLOSED_UPSTREAM.
+	ErrPRWorkflowProtectedPathLocked = errors.New("pr workflow is terminally blocked by protected path policy (only REJECTED or CLOSED_UPSTREAM allowed)")
+	// ErrPRWorkflowTerminalLocked is returned when a workflow already in a final state attempts
+	// to transition out of it.
+	ErrPRWorkflowTerminalLocked = errors.New("pr workflow is in a terminal state and cannot transition")
+	// ErrRepoLockHeld is returned when another active workflow holds the repo exclusive lock.
+	ErrRepoLockHeld = errors.New("repo exclusive lock is held by another active workflow")
+	// ErrPromptNotActive is returned when consuming a prompt that is not PENDING or has expired.
+	ErrPromptNotActive = errors.New("pending prompt is not active (consumed, superseded, or expired)")
+)
+
+// PR workflow states (v0.2 Phase 1 durable state machine).
+const (
+	PRStateDiscovered          = "DISCOVERED"
+	PRStatePreparingWorktree   = "PREPARING_WORKTREE"
+	PRStatePreGateCheck        = "PRE_GATE_CHECK"
+	PRStateAuditing            = "AUDITING"
+	PRStateAwaitingTGAnswer    = "AWAITING_TG_ANSWER"
+	PRStateAwaitingTGDecision  = "AWAITING_TG_DECISION"
+	PRStateRefining            = "REFINING"
+	PRStateApprovedQueued      = "APPROVED_QUEUED"
+	PRStateMerging             = "MERGING"
+	PRStateReleasing           = "RELEASING"
+	PRStateDeploying           = "DEPLOYING"
+	PRStateDeployed            = "DEPLOYED"
+	PRStateBlockedProtected    = "BLOCKED_PROTECTED_PATH"
+	PRStateBlocked             = "BLOCKED"
+	PRStateRejected            = "REJECTED"
+	PRStateClosedUpstream      = "CLOSED_UPSTREAM"
+	PRStateFailed              = "FAILED"
+	PRStateCompleted           = "COMPLETED"
+	PRPromptStatusPending      = "PENDING"
+	PRPromptStatusConsumed     = "CONSUMED"
+	PRPromptStatusSuperseded   = "SUPERSEDED"
+	PRPromptStatusExpired      = "EXPIRED"
+	PRDeployStateSucceeded     = "SUCCEEDED"
+	PRDeployStateRolledBack    = "ROLLED_BACK"
+	PRReleaseStatePlanned      = "PLANNED"
+	defaultGateTier            = "C"
+	defaultMessagesJSON        = "[]"
+	defaultDeploySnapshotState = "STAGING_OK"
+)
+
+// prWorkflowNonTerminalStates are the states eligible for Head-Drift preemption.
+var prWorkflowNonTerminalStates = map[string]bool{
+	PRStateDiscovered:         true,
+	PRStatePreparingWorktree:  true,
+	PRStatePreGateCheck:       true,
+	PRStateAuditing:           true,
+	PRStateAwaitingTGAnswer:   true,
+	PRStateAwaitingTGDecision: true,
+	PRStateRefining:           true,
+	PRStateApprovedQueued:     true,
+}
+
+// prWorkflowTerminalStates are the locked/terminal states whose pr_head_sha is immutable and
+// which invalidate in-flight worker fencing tokens upon entry.
+var prWorkflowTerminalStates = map[string]bool{
+	PRStateBlockedProtected: true,
+	PRStateRejected:         true,
+	PRStateClosedUpstream:   true,
+	PRStateCompleted:        true,
+	PRStateFailed:           true,
+}
+
+func isPRWorkflowTerminalState(state string) bool {
+	return prWorkflowTerminalStates[state]
+}
+
+// prWorkflowFinalStates are the locked final states from which NO transition is permitted.
+// BLOCKED_PROTECTED_PATH is excluded because it may still resolve to REJECTED or CLOSED_UPSTREAM.
+var prWorkflowFinalStates = map[string]bool{
+	PRStateRejected:       true,
+	PRStateClosedUpstream: true,
+	PRStateCompleted:      true,
+	PRStateFailed:         true,
+}
+
+func isPRWorkflowFinalState(state string) bool {
+	return prWorkflowFinalStates[state]
+}
+
+// extractBootUUIDFromOwner extracts the boot UUID segment from a lease owner of the form
+// "<prefix>:<bootUUID>:<worker>" (or treats a bare value without ':' as the boot UUID).
+func extractBootUUIDFromOwner(owner string) string {
+	owner = strings.TrimSpace(owner)
+	if owner == "" {
+		return ""
+	}
+	parts := strings.Split(owner, ":")
+	if len(parts) >= 2 {
+		return strings.TrimSpace(parts[1])
+	}
+	return owner
+}
+
+// PRWorkflow is one row of the durable pr_workflows table (1 PR = 1 row).
+type PRWorkflow struct {
+	WorkflowID         string
+	RepoID             string
+	PRNumber           int
+	RemoteRepo         string
+	PRTitle            string
+	PRAuthor           string
+	PRAuthorAssoc      string
+	IsExternal         bool
+	BaseBranch         string
+	BaseSHA            string
+	HeadBranch         string
+	PRHeadSHA          string
+	ApprovedHeadSHA    string
+	Rev                int
+	State              string
+	GateTier           string
+	AuditWorktreePath  string
+	TGChatID           int64
+	TGThreadID         int64
+	TGDecisionMsgID    int64
+	TGProgressMsgID    int64
+	TGReportDocMsgID   int64
+	GoGateEvidenceJSON string
+	AuditReportJSON    string
+	WaiverDecisionJSON string
+	SessionPath        string
+	MessagesJSON       string
+	ProposedSemver     string
+	LeaseOwner         string
+	LeaseExpiresAtMs   int64
+	LastHeartbeatAtMs  int64
+	FencingToken       int64
+	CostUSDMicros      int64
+	TopicCloseDueMs    int64
+	FailureReason      string
+	CreatedAtMs        int64
+	UpdatedAtMs        int64
+}
+
+// PendingPrompt persists a ForceReply / topic-scoped pending answer context.
+type PendingPrompt struct {
+	PromptID        string
+	TGChatID        int64
+	TGThreadID      int64
+	TGUserID        int64
+	PromptMsgID     int64
+	TargetKind      string
+	TargetID        string
+	ExpectedRev     int
+	ExpectedHeadSHA string
+	Status          string
+	ExpiresAtMs     int64
+	CreatedAtMs     int64
+}
+
+// ReleaseRecord is the idempotent release ledger row.
+type ReleaseRecord struct {
+	ReleaseID        string
+	WorkflowID       string
+	RepoID           string
+	AdapterMode      string
+	PrevVersion      string
+	NextVersion      string
+	TagName          string
+	MergeCommitSHA   string
+	ReleaseCommitSHA string
+	State            string
+	ReleaseURL       string
+	AssetsSHA256JSON string
+	ErrorDetail      string
+	CreatedAtMs      int64
+	UpdatedAtMs      int64
+}
+
+// DeploySnapshot is the transactional deploy snapshot & deterministic rollback ledger row.
+type DeploySnapshot struct {
+	SnapshotID         string
+	WorkflowID         string
+	ReleaseID          string
+	RepoID             string
+	Strategy           string
+	State              string
+	PreDeployRefSHA    string
+	TargetRefSHA       string
+	ExpectedVersion    string
+	TargetsBackupJSON  string
+	SwapEpochSec       int64
+	PreRestarts        int64
+	HealthReportJSON   string
+	RollbackReportJSON string
+	StartedAtMs        int64
+	CompletedAtMs      int64
+}
+
+func migrateV4(db *sql.DB) error {
+	ddl := `
+CREATE TABLE IF NOT EXISTS pr_workflows (
+	workflow_id TEXT PRIMARY KEY,
+	repo_id TEXT NOT NULL,
+	pr_number INTEGER NOT NULL,
+	remote_repo TEXT NOT NULL DEFAULT '',
+	pr_title TEXT NOT NULL DEFAULT '',
+	pr_author TEXT NOT NULL DEFAULT '',
+	pr_author_assoc TEXT NOT NULL DEFAULT '',
+	is_external INTEGER NOT NULL DEFAULT 0,
+	base_branch TEXT NOT NULL DEFAULT '',
+	base_sha TEXT NOT NULL DEFAULT '',
+	head_branch TEXT NOT NULL DEFAULT '',
+	pr_head_sha TEXT NOT NULL DEFAULT '',
+	approved_head_sha TEXT NOT NULL DEFAULT '',
+	rev INTEGER NOT NULL DEFAULT 1,
+	state TEXT NOT NULL,
+	gate_tier TEXT NOT NULL DEFAULT 'C',
+	audit_worktree_path TEXT NOT NULL DEFAULT '',
+	tg_chat_id INTEGER NOT NULL DEFAULT 0,
+	tg_thread_id INTEGER NOT NULL DEFAULT 0,
+	tg_decision_msg_id INTEGER NOT NULL DEFAULT 0,
+	tg_progress_msg_id INTEGER NOT NULL DEFAULT 0,
+	tg_report_doc_msg_id INTEGER NOT NULL DEFAULT 0,
+	go_gate_evidence_json TEXT NOT NULL DEFAULT '',
+	audit_report_json TEXT NOT NULL DEFAULT '',
+	waiver_decision_json TEXT NOT NULL DEFAULT '',
+	session_path TEXT NOT NULL DEFAULT '',
+	messages_json TEXT NOT NULL DEFAULT '[]',
+	proposed_semver TEXT NOT NULL DEFAULT '',
+	lease_owner TEXT NOT NULL DEFAULT '',
+	lease_expires_at_ms INTEGER NOT NULL DEFAULT 0,
+	last_heartbeat_at_ms INTEGER NOT NULL DEFAULT 0,
+	fencing_token INTEGER NOT NULL DEFAULT 0,
+	cost_usd_micros INTEGER NOT NULL DEFAULT 0,
+	topic_close_due_ms INTEGER NOT NULL DEFAULT 0,
+	failure_reason TEXT NOT NULL DEFAULT '',
+	created_at_ms INTEGER NOT NULL,
+	updated_at_ms INTEGER NOT NULL,
+	UNIQUE(repo_id, pr_number)
+);
+CREATE INDEX IF NOT EXISTS idx_pr_workflows_state_updated ON pr_workflows(state, updated_at_ms);
+CREATE INDEX IF NOT EXISTS idx_pr_workflows_tg_thread ON pr_workflows(tg_chat_id, tg_thread_id);
+
+CREATE TABLE IF NOT EXISTS pending_prompts (
+	prompt_id TEXT PRIMARY KEY,
+	tg_chat_id INTEGER NOT NULL DEFAULT 0,
+	tg_thread_id INTEGER NOT NULL DEFAULT 0,
+	tg_user_id INTEGER NOT NULL DEFAULT 0,
+	prompt_msg_id INTEGER NOT NULL DEFAULT 0,
+	target_kind TEXT NOT NULL DEFAULT '',
+	target_id TEXT NOT NULL DEFAULT '',
+	expected_rev INTEGER NOT NULL DEFAULT 0,
+	expected_head_sha TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL DEFAULT 'PENDING',
+	expires_at_ms INTEGER NOT NULL DEFAULT 0,
+	created_at_ms INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_pending_prompts_lookup ON pending_prompts(tg_chat_id, tg_user_id, status, expires_at_ms);
+
+CREATE TABLE IF NOT EXISTS repo_exclusive_locks (
+	repo_id TEXT PRIMARY KEY,
+	workflow_id TEXT NOT NULL DEFAULT '',
+	operation TEXT NOT NULL DEFAULT '',
+	holder_boot_uuid TEXT NOT NULL DEFAULT '',
+	fencing_token INTEGER NOT NULL DEFAULT 0,
+	acquired_at_ms INTEGER NOT NULL DEFAULT 0,
+	expires_at_ms INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS release_records (
+	release_id TEXT PRIMARY KEY,
+	workflow_id TEXT NOT NULL REFERENCES pr_workflows(workflow_id) ON DELETE CASCADE,
+	repo_id TEXT NOT NULL,
+	adapter_mode TEXT NOT NULL DEFAULT '',
+	prev_version TEXT NOT NULL DEFAULT '',
+	next_version TEXT NOT NULL DEFAULT '',
+	tag_name TEXT NOT NULL DEFAULT '',
+	merge_commit_sha TEXT NOT NULL DEFAULT '',
+	release_commit_sha TEXT NOT NULL DEFAULT '',
+	state TEXT NOT NULL,
+	release_url TEXT NOT NULL DEFAULT '',
+	assets_sha256_json TEXT NOT NULL DEFAULT '',
+	error_detail TEXT NOT NULL DEFAULT '',
+	created_at_ms INTEGER NOT NULL,
+	updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS deploy_snapshots (
+	snapshot_id TEXT PRIMARY KEY,
+	workflow_id TEXT NOT NULL DEFAULT '',
+	release_id TEXT NOT NULL DEFAULT '',
+	repo_id TEXT NOT NULL DEFAULT '',
+	strategy TEXT NOT NULL DEFAULT '',
+	state TEXT NOT NULL,
+	pre_deploy_ref_sha TEXT NOT NULL DEFAULT '',
+	target_ref_sha TEXT NOT NULL DEFAULT '',
+	expected_version TEXT NOT NULL DEFAULT '',
+	targets_backup_json TEXT NOT NULL DEFAULT '',
+	swap_epoch_sec INTEGER NOT NULL DEFAULT 0,
+	pre_restarts INTEGER NOT NULL DEFAULT 0,
+	health_report_json TEXT NOT NULL DEFAULT '',
+	rollback_report_json TEXT NOT NULL DEFAULT '',
+	started_at_ms INTEGER NOT NULL DEFAULT 0,
+	completed_at_ms INTEGER NOT NULL DEFAULT 0
+);
+`
+	if _, err := db.Exec(ddl); err != nil {
+		return fmt.Errorf("migrate v4 schema: %w", err)
+	}
+	return nil
+}
+
+const prWorkflowSelectCols = `SELECT workflow_id, repo_id, pr_number, remote_repo, pr_title, pr_author, pr_author_assoc,
+	is_external, base_branch, base_sha, head_branch, pr_head_sha, approved_head_sha, rev, state, gate_tier,
+	audit_worktree_path, tg_chat_id, tg_thread_id, tg_decision_msg_id, tg_progress_msg_id, tg_report_doc_msg_id,
+	go_gate_evidence_json, audit_report_json, waiver_decision_json, session_path, messages_json, proposed_semver,
+	lease_owner, lease_expires_at_ms, last_heartbeat_at_ms, fencing_token, cost_usd_micros, topic_close_due_ms,
+	failure_reason, created_at_ms, updated_at_ms FROM pr_workflows`
+
+func scanPRWorkflow(s rowScanner) (PRWorkflow, error) {
+	var wf PRWorkflow
+	var isExternal int
+	err := s.Scan(
+		&wf.WorkflowID, &wf.RepoID, &wf.PRNumber, &wf.RemoteRepo, &wf.PRTitle, &wf.PRAuthor, &wf.PRAuthorAssoc,
+		&isExternal, &wf.BaseBranch, &wf.BaseSHA, &wf.HeadBranch, &wf.PRHeadSHA, &wf.ApprovedHeadSHA, &wf.Rev,
+		&wf.State, &wf.GateTier, &wf.AuditWorktreePath, &wf.TGChatID, &wf.TGThreadID, &wf.TGDecisionMsgID,
+		&wf.TGProgressMsgID, &wf.TGReportDocMsgID, &wf.GoGateEvidenceJSON, &wf.AuditReportJSON, &wf.WaiverDecisionJSON,
+		&wf.SessionPath, &wf.MessagesJSON, &wf.ProposedSemver, &wf.LeaseOwner, &wf.LeaseExpiresAtMs,
+		&wf.LastHeartbeatAtMs, &wf.FencingToken, &wf.CostUSDMicros, &wf.TopicCloseDueMs, &wf.FailureReason,
+		&wf.CreatedAtMs, &wf.UpdatedAtMs,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return PRWorkflow{}, ErrNotFound
+	}
+	if err != nil {
+		return PRWorkflow{}, err
+	}
+	wf.IsExternal = isExternal != 0
+	return wf, nil
+}
+
+func getPRWorkflowByIDTx(tx *sql.Tx, workflowID string) (PRWorkflow, error) {
+	return scanPRWorkflow(tx.QueryRow(prWorkflowSelectCols+` WHERE workflow_id = ?`, workflowID))
+}
+
+func getPRWorkflowByRepoPRTx(tx *sql.Tx, repoID string, prNumber int) (PRWorkflow, error) {
+	return scanPRWorkflow(tx.QueryRow(prWorkflowSelectCols+` WHERE repo_id = ? AND pr_number = ?`, repoID, prNumber))
+}
+
+// UpsertPRWorkflow inserts a newly discovered PR workflow or updates an existing one.
+// Head-Drift preemption: if the existing workflow is in ANY non-terminal state and the incoming
+// pr_head_sha differs, it atomically bumps rev & fencing_token, clears approved_head_sha, resets
+// state to DISCOVERED, supersedes all PENDING prompts for the workflow, and returns drifted=true.
+func (s *Store) UpsertPRWorkflow(wf PRWorkflow, nowMs int64) (PRWorkflow, bool, error) {
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+	if strings.TrimSpace(wf.RepoID) == "" {
+		return PRWorkflow{}, false, errors.New("pr workflow repo_id is required")
+	}
+	if wf.PRNumber <= 0 {
+		return PRWorkflow{}, false, errors.New("pr workflow pr_number must be > 0")
+	}
+	if strings.TrimSpace(wf.WorkflowID) == "" {
+		wf.WorkflowID = NewID("prw")
+	}
+	if strings.TrimSpace(wf.State) == "" {
+		wf.State = PRStateDiscovered
+	}
+	if strings.TrimSpace(wf.GateTier) == "" {
+		wf.GateTier = defaultGateTier
+	}
+	if strings.TrimSpace(wf.MessagesJSON) == "" {
+		wf.MessagesJSON = defaultMessagesJSON
+	}
+	if wf.Rev <= 0 {
+		wf.Rev = 1
+	}
+	wf.CreatedAtMs = nowMs
+	wf.UpdatedAtMs = nowMs
+
+	tx, err := s.writer.BeginTx(context.Background(), nil)
+	if err != nil {
+		return PRWorkflow{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	existing, err := getPRWorkflowByRepoPRTx(tx, wf.RepoID, wf.PRNumber)
+	if errors.Is(err, ErrNotFound) {
+		if _, err = tx.Exec(
+			`INSERT INTO pr_workflows(
+				workflow_id, repo_id, pr_number, remote_repo, pr_title, pr_author, pr_author_assoc, is_external,
+				base_branch, base_sha, head_branch, pr_head_sha, approved_head_sha, rev, state, gate_tier,
+				audit_worktree_path, tg_chat_id, tg_thread_id, tg_decision_msg_id, tg_progress_msg_id, tg_report_doc_msg_id,
+				go_gate_evidence_json, audit_report_json, waiver_decision_json, session_path, messages_json, proposed_semver,
+				lease_owner, lease_expires_at_ms, last_heartbeat_at_ms, fencing_token, cost_usd_micros, topic_close_due_ms,
+				failure_reason, created_at_ms, updated_at_ms
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			wf.WorkflowID, wf.RepoID, wf.PRNumber, wf.RemoteRepo, wf.PRTitle, wf.PRAuthor, wf.PRAuthorAssoc, boolToInt(wf.IsExternal),
+			wf.BaseBranch, wf.BaseSHA, wf.HeadBranch, wf.PRHeadSHA, wf.ApprovedHeadSHA, wf.Rev, wf.State, wf.GateTier,
+			wf.AuditWorktreePath, wf.TGChatID, wf.TGThreadID, wf.TGDecisionMsgID, wf.TGProgressMsgID, wf.TGReportDocMsgID,
+			wf.GoGateEvidenceJSON, wf.AuditReportJSON, wf.WaiverDecisionJSON, wf.SessionPath, wf.MessagesJSON, wf.ProposedSemver,
+			wf.LeaseOwner, wf.LeaseExpiresAtMs, wf.LastHeartbeatAtMs, wf.FencingToken, wf.CostUSDMicros, wf.TopicCloseDueMs,
+			wf.FailureReason, wf.CreatedAtMs, wf.UpdatedAtMs,
+		); err != nil {
+			return PRWorkflow{}, false, err
+		}
+		saved, err := getPRWorkflowByIDTx(tx, wf.WorkflowID)
+		if err != nil {
+			return PRWorkflow{}, false, err
+		}
+		if err = tx.Commit(); err != nil {
+			return PRWorkflow{}, false, err
+		}
+		return saved, false, nil
+	}
+	if err != nil {
+		return PRWorkflow{}, false, err
+	}
+
+	merged := existing
+	if strings.TrimSpace(wf.RemoteRepo) != "" {
+		merged.RemoteRepo = wf.RemoteRepo
+	}
+	if strings.TrimSpace(wf.PRTitle) != "" {
+		merged.PRTitle = wf.PRTitle
+	}
+	if strings.TrimSpace(wf.PRAuthor) != "" {
+		merged.PRAuthor = wf.PRAuthor
+	}
+	if strings.TrimSpace(wf.PRAuthorAssoc) != "" {
+		merged.PRAuthorAssoc = wf.PRAuthorAssoc
+	}
+	if wf.IsExternal {
+		merged.IsExternal = true
+	}
+	if strings.TrimSpace(wf.BaseBranch) != "" {
+		merged.BaseBranch = wf.BaseBranch
+	}
+	if strings.TrimSpace(wf.BaseSHA) != "" {
+		merged.BaseSHA = wf.BaseSHA
+	}
+	if strings.TrimSpace(wf.HeadBranch) != "" {
+		merged.HeadBranch = wf.HeadBranch
+	}
+	if wf.TGChatID != 0 {
+		merged.TGChatID = wf.TGChatID
+	}
+	if wf.TGThreadID != 0 {
+		merged.TGThreadID = wf.TGThreadID
+	}
+	if wf.TGDecisionMsgID != 0 {
+		merged.TGDecisionMsgID = wf.TGDecisionMsgID
+	}
+	if wf.TGProgressMsgID != 0 {
+		merged.TGProgressMsgID = wf.TGProgressMsgID
+	}
+	if wf.TGReportDocMsgID != 0 {
+		merged.TGReportDocMsgID = wf.TGReportDocMsgID
+	}
+
+	// Any state outside the 8 non-terminal states keeps its pr_head_sha immutable
+	// (prevents unblocking, merge/release/deploy SHA mutation, or audit drift).
+	stateLocked := !prWorkflowNonTerminalStates[existing.State]
+	drifted := !stateLocked &&
+		strings.TrimSpace(wf.PRHeadSHA) != "" &&
+		wf.PRHeadSHA != existing.PRHeadSHA &&
+		prWorkflowNonTerminalStates[existing.State]
+	if drifted {
+		merged.PRHeadSHA = wf.PRHeadSHA
+		merged.Rev = existing.Rev + 1
+		merged.FencingToken = existing.FencingToken + 1
+		merged.ApprovedHeadSHA = ""
+		merged.State = PRStateDiscovered
+		merged.FailureReason = ""
+		// Head-Drift preemption invalidates any in-flight worker lease.
+		merged.LeaseOwner = ""
+		merged.LeaseExpiresAtMs = 0
+		merged.LastHeartbeatAtMs = 0
+	} else if !stateLocked && strings.TrimSpace(wf.PRHeadSHA) != "" {
+		merged.PRHeadSHA = wf.PRHeadSHA
+	}
+	merged.UpdatedAtMs = nowMs
+
+	if _, err = tx.Exec(
+		`UPDATE pr_workflows
+		 SET remote_repo = ?, pr_title = ?, pr_author = ?, pr_author_assoc = ?, is_external = ?,
+		     base_branch = ?, base_sha = ?, head_branch = ?, pr_head_sha = ?, approved_head_sha = ?,
+		     rev = ?, state = ?, fencing_token = ?, failure_reason = ?,
+		     lease_owner = ?, lease_expires_at_ms = ?, last_heartbeat_at_ms = ?,
+		     tg_chat_id = ?, tg_thread_id = ?, tg_decision_msg_id = ?,
+		     tg_progress_msg_id = ?, tg_report_doc_msg_id = ?, updated_at_ms = ?
+		 WHERE workflow_id = ?`,
+		merged.RemoteRepo, merged.PRTitle, merged.PRAuthor, merged.PRAuthorAssoc, boolToInt(merged.IsExternal),
+		merged.BaseBranch, merged.BaseSHA, merged.HeadBranch, merged.PRHeadSHA, merged.ApprovedHeadSHA,
+		merged.Rev, merged.State, merged.FencingToken, merged.FailureReason,
+		merged.LeaseOwner, merged.LeaseExpiresAtMs, merged.LastHeartbeatAtMs,
+		merged.TGChatID, merged.TGThreadID, merged.TGDecisionMsgID,
+		merged.TGProgressMsgID, merged.TGReportDocMsgID, merged.UpdatedAtMs, existing.WorkflowID,
+	); err != nil {
+		return PRWorkflow{}, false, err
+	}
+	if drifted {
+		if _, err = tx.Exec(
+			`UPDATE pending_prompts SET status = ? WHERE target_kind = 'pr_workflow' AND target_id = ? AND status = ?`,
+			PRPromptStatusSuperseded, existing.WorkflowID, PRPromptStatusPending,
+		); err != nil {
+			return PRWorkflow{}, false, err
+		}
+	}
+	saved, err := getPRWorkflowByIDTx(tx, existing.WorkflowID)
+	if err != nil {
+		return PRWorkflow{}, false, err
+	}
+	if err = tx.Commit(); err != nil {
+		return PRWorkflow{}, false, err
+	}
+	return saved, drifted, nil
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func (s *Store) GetPRWorkflowByID(workflowID string) (PRWorkflow, error) {
+	return scanPRWorkflow(s.reader.QueryRow(prWorkflowSelectCols+` WHERE workflow_id = ?`, workflowID))
+}
+
+func (s *Store) GetPRWorkflowByRepoPR(repoID string, prNumber int) (PRWorkflow, error) {
+	return scanPRWorkflow(s.reader.QueryRow(prWorkflowSelectCols+` WHERE repo_id = ? AND pr_number = ?`, repoID, prNumber))
+}
+
+func (s *Store) GetPRWorkflowByThread(chatID, threadID int64) (PRWorkflow, error) {
+	return scanPRWorkflow(s.reader.QueryRow(prWorkflowSelectCols+` WHERE tg_chat_id = ? AND tg_thread_id = ? ORDER BY updated_at_ms DESC LIMIT 1`, chatID, threadID))
+}
+
+// ListPRWorkflows lists workflows ordered by most recently updated, optionally filtered by state.
+func (s *Store) ListPRWorkflows(state string, limit int) ([]PRWorkflow, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if st := strings.TrimSpace(state); st != "" && st != "ALL" {
+		rows, err = s.reader.Query(prWorkflowSelectCols+` WHERE state = ? ORDER BY updated_at_ms DESC LIMIT ?`, st, limit)
+	} else {
+		rows, err = s.reader.Query(prWorkflowSelectCols+` ORDER BY updated_at_ms DESC LIMIT ?`, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []PRWorkflow
+	for rows.Next() {
+		wf, err := scanPRWorkflow(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, wf)
+	}
+	return out, nil
+}
+
+// ListActivePRWorktreeBasenames returns the basenames of audit worktrees belonging to non-terminal
+// PR workflows for repoID, so ReconcileOrphans never prunes an in-flight PR audit worktree.
+func (s *Store) ListActivePRWorktreeBasenames(repoID string) (map[string]bool, error) {
+	rows, err := s.reader.Query(
+		`SELECT audit_worktree_path FROM pr_workflows
+		 WHERE repo_id = ? AND audit_worktree_path != ''
+		   AND state NOT IN ('BLOCKED_PROTECTED_PATH', 'REJECTED', 'CLOSED_UPSTREAM', 'COMPLETED', 'FAILED')`,
+		repoID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	active := make(map[string]bool)
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, err
+		}
+		base := filepath.Base(p)
+		if base != "" && base != "." && base != string(filepath.Separator) {
+			active[base] = true
+		}
+	}
+	return active, nil
+}
+
+// ApplyPRDecisionCAS applies a deterministic decision transition guarded by BOTH rev and pr_head_sha.
+// A workflow in BLOCKED_PROTECTED_PATH may ONLY transition to REJECTED or CLOSED_UPSTREAM.
+func (s *Store) ApplyPRDecisionCAS(wfID string, expectedRev int, expectedHeadSHA string, nextState string, approvedHeadSHA string, waiverJSON string, proposedSemver string, nowMs int64) (PRWorkflow, error) {
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+	nextState = strings.TrimSpace(nextState)
+	if nextState == "" {
+		return PRWorkflow{}, errors.New("next state must not be empty")
+	}
+	tx, err := s.writer.BeginTx(context.Background(), nil)
+	if err != nil {
+		return PRWorkflow{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	wf, err := getPRWorkflowByIDTx(tx, wfID)
+	if err != nil {
+		return PRWorkflow{}, err
+	}
+	if wf.Rev != expectedRev || wf.PRHeadSHA != expectedHeadSHA {
+		return PRWorkflow{}, ErrPRWorkflowCASConflict
+	}
+	if wf.State == PRStateBlockedProtected && nextState != PRStateRejected && nextState != PRStateClosedUpstream {
+		return PRWorkflow{}, ErrPRWorkflowProtectedPathLocked
+	}
+	if isPRWorkflowFinalState(wf.State) {
+		return PRWorkflow{}, ErrPRWorkflowTerminalLocked
+	}
+	waiver := wf.WaiverDecisionJSON
+	if strings.TrimSpace(waiverJSON) != "" {
+		waiver = waiverJSON
+	}
+	semver := wf.ProposedSemver
+	if strings.TrimSpace(proposedSemver) != "" {
+		semver = proposedSemver
+	}
+	// Entering any terminal/locked state immediately invalidates all in-flight worker tokens.
+	fencingBump := 0
+	if isPRWorkflowTerminalState(nextState) {
+		fencingBump = 1
+	}
+	res, err := tx.Exec(
+		`UPDATE pr_workflows
+		 SET state = ?, approved_head_sha = ?, waiver_decision_json = ?, proposed_semver = ?,
+		     rev = rev + 1, fencing_token = fencing_token + ?, updated_at_ms = ?
+		 WHERE workflow_id = ? AND rev = ?`,
+		nextState, approvedHeadSHA, waiver, semver, fencingBump, nowMs, wfID, expectedRev,
+	)
+	if err != nil {
+		return PRWorkflow{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return PRWorkflow{}, ErrPRWorkflowCASConflict
+	}
+	updated, err := getPRWorkflowByIDTx(tx, wfID)
+	if err != nil {
+		return PRWorkflow{}, err
+	}
+	if err = tx.Commit(); err != nil {
+		return PRWorkflow{}, err
+	}
+	return updated, nil
+}
+
+// TransitionPRWorkflowFenced mutates a workflow state only when the caller holds the current fencing token.
+func (s *Store) TransitionPRWorkflowFenced(wfID string, fencingToken int64, nextState string, failureReason string, nowMs int64) (PRWorkflow, error) {
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+	nextState = strings.TrimSpace(nextState)
+	if nextState == "" {
+		return PRWorkflow{}, errors.New("next state must not be empty")
+	}
+	tx, err := s.writer.BeginTx(context.Background(), nil)
+	if err != nil {
+		return PRWorkflow{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	cur, err := getPRWorkflowByIDTx(tx, wfID)
+	if err != nil {
+		return PRWorkflow{}, err
+	}
+	if cur.FencingToken != fencingToken {
+		return PRWorkflow{}, ErrFencingTokenMismatch
+	}
+	if cur.State == PRStateBlockedProtected && nextState != PRStateRejected && nextState != PRStateClosedUpstream {
+		return PRWorkflow{}, ErrPRWorkflowProtectedPathLocked
+	}
+	if isPRWorkflowFinalState(cur.State) {
+		return PRWorkflow{}, ErrPRWorkflowTerminalLocked
+	}
+	// Entering any terminal/locked state immediately invalidates all in-flight worker tokens.
+	fencingBump := 0
+	if isPRWorkflowTerminalState(nextState) {
+		fencingBump = 1
+	}
+	res, err := tx.Exec(
+		`UPDATE pr_workflows
+		 SET state = ?,
+		     failure_reason = CASE WHEN ? != '' THEN ? ELSE failure_reason END,
+		     rev = rev + 1,
+		     fencing_token = fencing_token + ?,
+		     updated_at_ms = ?
+		 WHERE workflow_id = ? AND fencing_token = ?`,
+		nextState, failureReason, failureReason, fencingBump, nowMs, wfID, fencingToken,
+	)
+	if err != nil {
+		return PRWorkflow{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return PRWorkflow{}, ErrFencingTokenMismatch
+	}
+	updated, err := getPRWorkflowByIDTx(tx, wfID)
+	if err != nil {
+		return PRWorkflow{}, err
+	}
+	if err = tx.Commit(); err != nil {
+		return PRWorkflow{}, err
+	}
+	return updated, nil
+}
+
+// RecoverOrphanPRWorkflows recovers lease-bearing PR workflows whose lease belongs to a previous
+// daemon boot_uuid or has expired, resetting them to DISCOVERED with a bumped fencing token.
+func (s *Store) RecoverOrphanPRWorkflows(currentBootUUID string, nowMs int64) ([]string, error) {
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+	tx, err := s.writer.BeginTx(context.Background(), nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.Query(
+		`SELECT workflow_id, state, lease_owner, lease_expires_at_ms, fencing_token
+		 FROM pr_workflows
+		 WHERE lease_owner != '' AND state IN ('PREPARING_WORKTREE', 'PRE_GATE_CHECK', 'AUDITING', 'REFINING', 'APPROVED_QUEUED')`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	type orphanWF struct {
+		workflowID   string
+		owner        string
+		expiresAt    int64
+		fencingToken int64
+	}
+	var targets []orphanWF
+	for rows.Next() {
+		var id, state, owner string
+		var expires, fencingToken int64
+		if scanErr := rows.Scan(&id, &state, &owner, &expires, &fencingToken); scanErr != nil {
+			_ = rows.Close()
+			return nil, scanErr
+		}
+		ownerBoot := extractBootUUIDFromOwner(owner)
+		fromOldBoot := currentBootUUID != "" && owner != "" && ownerBoot != "" && ownerBoot != currentBootUUID
+		// A zero lease_expires_at_ms means no lease deadline was set; never treat it as expired.
+		expired := expires > 0 && expires <= nowMs
+		if fromOldBoot || expired {
+			targets = append(targets, orphanWF{workflowID: id, owner: owner, expiresAt: expires, fencingToken: fencingToken})
+		}
+	}
+	_ = rows.Close()
+
+	var recovered []string
+	for _, t := range targets {
+		res, execErr := tx.Exec(
+			`UPDATE pr_workflows
+			 SET state = ?, lease_owner = '', lease_expires_at_ms = 0, fencing_token = fencing_token + 1, updated_at_ms = ?
+			 WHERE workflow_id = ? AND fencing_token = ? AND lease_owner = ?`,
+			PRStateDiscovered, nowMs, t.workflowID, t.fencingToken, t.owner,
+		)
+		if execErr != nil {
+			return nil, execErr
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			recovered = append(recovered, t.workflowID)
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, err
+	}
+	return recovered, nil
+}
+
+// AcquireRepoExclusiveLock acquires the per-repo merge/release/deploy mutex.
+// Expired leases are safely taken over with a monotonically increasing fencing token.
+func (s *Store) AcquireRepoExclusiveLock(repoID, workflowID, operation, holderBootUUID string, ttl time.Duration, nowMs int64) (int64, error) {
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+	if strings.TrimSpace(repoID) == "" {
+		return 0, errors.New("repo_id is required")
+	}
+	if ttl <= 0 {
+		ttl = 5 * time.Minute
+	}
+	expiresAt := nowMs + ttl.Milliseconds()
+
+	tx, err := s.writer.BeginTx(context.Background(), nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var holderWorkflow, holderBoot string
+	var token, expires int64
+	err = tx.QueryRow(
+		`SELECT workflow_id, holder_boot_uuid, fencing_token, expires_at_ms FROM repo_exclusive_locks WHERE repo_id = ?`,
+		repoID,
+	).Scan(&holderWorkflow, &holderBoot, &token, &expires)
+	if errors.Is(err, sql.ErrNoRows) {
+		if _, err = tx.Exec(
+			`INSERT INTO repo_exclusive_locks(repo_id, workflow_id, operation, holder_boot_uuid, fencing_token, acquired_at_ms, expires_at_ms)
+			 VALUES (?, ?, ?, ?, 1, ?, ?)`,
+			repoID, workflowID, operation, holderBootUUID, nowMs, expiresAt,
+		); err != nil {
+			return 0, err
+		}
+		if err = tx.Commit(); err != nil {
+			return 0, err
+		}
+		return 1, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+
+	if expires > nowMs {
+		// Only the exact same workflow in the same boot process may re-enter and refresh the lease.
+		// A different boot/overlapping process must wait for expiry and take over with token+1.
+		if holderWorkflow != workflowID || holderBoot != holderBootUUID {
+			return 0, ErrRepoLockHeld
+		}
+		if _, err = tx.Exec(
+			`UPDATE repo_exclusive_locks SET operation = ?, holder_boot_uuid = ?, expires_at_ms = ? WHERE repo_id = ? AND fencing_token = ?`,
+			operation, holderBootUUID, expiresAt, repoID, token,
+		); err != nil {
+			return 0, err
+		}
+		if err = tx.Commit(); err != nil {
+			return 0, err
+		}
+		return token, nil
+	}
+
+	// Expired lease takeover (or same workflow re-acquiring after expiry): bump fencing token.
+	newToken := token + 1
+	if _, err = tx.Exec(
+		`UPDATE repo_exclusive_locks
+		 SET workflow_id = ?, operation = ?, holder_boot_uuid = ?, fencing_token = ?, acquired_at_ms = ?, expires_at_ms = ?
+		 WHERE repo_id = ?`,
+		workflowID, operation, holderBootUUID, newToken, nowMs, expiresAt, repoID,
+	); err != nil {
+		return 0, err
+	}
+	if err = tx.Commit(); err != nil {
+		return 0, err
+	}
+	return newToken, nil
+}
+
+// HeartbeatRepoExclusiveLock renews a held lock only when the fencing token still matches.
+func (s *Store) HeartbeatRepoExclusiveLock(repoID, workflowID string, fencingToken int64, ttl time.Duration, nowMs int64) error {
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+	if ttl <= 0 {
+		ttl = 5 * time.Minute
+	}
+	tx, err := s.writer.BeginTx(context.Background(), nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.Exec(
+		`UPDATE repo_exclusive_locks SET expires_at_ms = ? WHERE repo_id = ? AND workflow_id = ? AND fencing_token = ?`,
+		nowMs+ttl.Milliseconds(), repoID, workflowID, fencingToken,
+	)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrFencingTokenMismatch
+	}
+	return tx.Commit()
+}
+
+// ReleaseRepoExclusiveLock releases a lock only when the fencing token matches (rejects stale releases).
+// The row is kept as a released tombstone (expires_at_ms=0) so fencing_token stays monotonic across releases.
+func (s *Store) ReleaseRepoExclusiveLock(repoID, workflowID string, fencingToken int64) error {
+	tx, err := s.writer.BeginTx(context.Background(), nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.Exec(
+		`UPDATE repo_exclusive_locks
+		 SET workflow_id = '', operation = '', holder_boot_uuid = '', expires_at_ms = 0
+		 WHERE repo_id = ? AND workflow_id = ? AND fencing_token = ? AND expires_at_ms > 0`,
+		repoID, workflowID, fencingToken,
+	)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrFencingTokenMismatch
+	}
+	return tx.Commit()
+}
+
+func scanPendingPrompt(s rowScanner) (PendingPrompt, error) {
+	var p PendingPrompt
+	err := s.Scan(
+		&p.PromptID, &p.TGChatID, &p.TGThreadID, &p.TGUserID, &p.PromptMsgID, &p.TargetKind, &p.TargetID,
+		&p.ExpectedRev, &p.ExpectedHeadSHA, &p.Status, &p.ExpiresAtMs, &p.CreatedAtMs,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return PendingPrompt{}, ErrNotFound
+	}
+	return p, err
+}
+
+// CreatePendingPrompt persists a ForceReply / topic-scoped pending prompt context.
+func (s *Store) CreatePendingPrompt(p PendingPrompt, nowMs int64) (PendingPrompt, error) {
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+	if strings.TrimSpace(p.PromptID) == "" {
+		p.PromptID = NewID("prm")
+	}
+	if strings.TrimSpace(p.Status) == "" {
+		p.Status = PRPromptStatusPending
+	}
+	if p.CreatedAtMs <= 0 {
+		p.CreatedAtMs = nowMs
+	}
+	tx, err := s.writer.BeginTx(context.Background(), nil)
+	if err != nil {
+		return PendingPrompt{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if p.Status == PRPromptStatusPending {
+		// Supersede any prior unconsumed PENDING prompt for the same target before inserting a new one.
+		if _, err = tx.Exec(
+			`UPDATE pending_prompts SET status = ? WHERE target_kind = ? AND target_id = ? AND status = ?`,
+			PRPromptStatusSuperseded, p.TargetKind, p.TargetID, PRPromptStatusPending,
+		); err != nil {
+			return PendingPrompt{}, err
+		}
+	}
+	if _, err = tx.Exec(
+		`INSERT INTO pending_prompts(prompt_id, tg_chat_id, tg_thread_id, tg_user_id, prompt_msg_id, target_kind, target_id,
+			expected_rev, expected_head_sha, status, expires_at_ms, created_at_ms)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		p.PromptID, p.TGChatID, p.TGThreadID, p.TGUserID, p.PromptMsgID, p.TargetKind, p.TargetID,
+		p.ExpectedRev, p.ExpectedHeadSHA, p.Status, p.ExpiresAtMs, p.CreatedAtMs,
+	); err != nil {
+		return PendingPrompt{}, err
+	}
+	if err = tx.Commit(); err != nil {
+		return PendingPrompt{}, err
+	}
+	return p, nil
+}
+
+// ConsumePendingPrompt atomically transitions a PENDING prompt to CONSUMED (rejecting expired/inactive prompts).
+func (s *Store) ConsumePendingPrompt(promptID string, nowMs int64) (PendingPrompt, error) {
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+	tx, err := s.writer.BeginTx(context.Background(), nil)
+	if err != nil {
+		return PendingPrompt{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	p, err := scanPendingPrompt(tx.QueryRow(
+		`SELECT prompt_id, tg_chat_id, tg_thread_id, tg_user_id, prompt_msg_id, target_kind, target_id,
+		        expected_rev, expected_head_sha, status, expires_at_ms, created_at_ms
+		 FROM pending_prompts WHERE prompt_id = ?`, promptID,
+	))
+	if err != nil {
+		return PendingPrompt{}, err
+	}
+	if p.Status != PRPromptStatusPending {
+		return PendingPrompt{}, ErrPromptNotActive
+	}
+	if p.ExpiresAtMs > 0 && p.ExpiresAtMs <= nowMs {
+		_, _ = tx.Exec(`UPDATE pending_prompts SET status = ? WHERE prompt_id = ? AND status = ?`, PRPromptStatusExpired, promptID, PRPromptStatusPending)
+		_ = tx.Commit()
+		return PendingPrompt{}, ErrPromptNotActive
+	}
+	res, err := tx.Exec(`UPDATE pending_prompts SET status = ? WHERE prompt_id = ? AND status = ?`, PRPromptStatusConsumed, promptID, PRPromptStatusPending)
+	if err != nil {
+		return PendingPrompt{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return PendingPrompt{}, ErrPromptNotActive
+	}
+	p.Status = PRPromptStatusConsumed
+	if err = tx.Commit(); err != nil {
+		return PendingPrompt{}, err
+	}
+	return p, nil
+}
+
+// SupersedePromptsForTarget marks all PENDING prompts for a target as SUPERSEDED.
+func (s *Store) SupersedePromptsForTarget(targetKind, targetID string, _ int64) (int64, error) {
+	tx, err := s.writer.BeginTx(context.Background(), nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.Exec(
+		`UPDATE pending_prompts SET status = ? WHERE target_kind = ? AND target_id = ? AND status = ?`,
+		PRPromptStatusSuperseded, targetKind, targetID, PRPromptStatusPending,
+	)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if err = tx.Commit(); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+func scanReleaseRecord(s rowScanner) (ReleaseRecord, error) {
+	var r ReleaseRecord
+	err := s.Scan(
+		&r.ReleaseID, &r.WorkflowID, &r.RepoID, &r.AdapterMode, &r.PrevVersion, &r.NextVersion, &r.TagName,
+		&r.MergeCommitSHA, &r.ReleaseCommitSHA, &r.State, &r.ReleaseURL, &r.AssetsSHA256JSON, &r.ErrorDetail,
+		&r.CreatedAtMs, &r.UpdatedAtMs,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ReleaseRecord{}, ErrNotFound
+	}
+	return r, err
+}
+
+// UpsertReleaseRecord creates or updates an idempotent release ledger row.
+func (s *Store) UpsertReleaseRecord(rec ReleaseRecord, nowMs int64) (ReleaseRecord, error) {
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+	if strings.TrimSpace(rec.ReleaseID) == "" {
+		rec.ReleaseID = NewID("rel")
+	}
+	if strings.TrimSpace(rec.State) == "" {
+		rec.State = PRReleaseStatePlanned
+	}
+	if rec.CreatedAtMs <= 0 {
+		rec.CreatedAtMs = nowMs
+	}
+	rec.UpdatedAtMs = nowMs
+	tx, err := s.writer.BeginTx(context.Background(), nil)
+	if err != nil {
+		return ReleaseRecord{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err = tx.Exec(
+		`INSERT INTO release_records(release_id, workflow_id, repo_id, adapter_mode, prev_version, next_version, tag_name,
+			merge_commit_sha, release_commit_sha, state, release_url, assets_sha256_json, error_detail, created_at_ms, updated_at_ms)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(release_id) DO UPDATE SET
+		   workflow_id = excluded.workflow_id,
+		   repo_id = excluded.repo_id,
+		   adapter_mode = excluded.adapter_mode,
+		   prev_version = excluded.prev_version,
+		   next_version = excluded.next_version,
+		   tag_name = excluded.tag_name,
+		   merge_commit_sha = excluded.merge_commit_sha,
+		   release_commit_sha = excluded.release_commit_sha,
+		   state = excluded.state,
+		   release_url = excluded.release_url,
+		   assets_sha256_json = excluded.assets_sha256_json,
+		   error_detail = excluded.error_detail,
+		   updated_at_ms = excluded.updated_at_ms`,
+		rec.ReleaseID, rec.WorkflowID, rec.RepoID, rec.AdapterMode, rec.PrevVersion, rec.NextVersion, rec.TagName,
+		rec.MergeCommitSHA, rec.ReleaseCommitSHA, rec.State, rec.ReleaseURL, rec.AssetsSHA256JSON, rec.ErrorDetail,
+		rec.CreatedAtMs, rec.UpdatedAtMs,
+	); err != nil {
+		return ReleaseRecord{}, err
+	}
+	saved, err := scanReleaseRecord(tx.QueryRow(
+		`SELECT release_id, workflow_id, repo_id, adapter_mode, prev_version, next_version, tag_name,
+		        merge_commit_sha, release_commit_sha, state, release_url, assets_sha256_json, error_detail,
+		        created_at_ms, updated_at_ms FROM release_records WHERE release_id = ?`, rec.ReleaseID,
+	))
+	if err != nil {
+		return ReleaseRecord{}, err
+	}
+	if err = tx.Commit(); err != nil {
+		return ReleaseRecord{}, err
+	}
+	return saved, nil
+}
+
+// GetReleaseRecord fetches a release ledger row by ID.
+func (s *Store) GetReleaseRecord(releaseID string) (ReleaseRecord, error) {
+	return scanReleaseRecord(s.reader.QueryRow(
+		`SELECT release_id, workflow_id, repo_id, adapter_mode, prev_version, next_version, tag_name,
+		        merge_commit_sha, release_commit_sha, state, release_url, assets_sha256_json, error_detail,
+		        created_at_ms, updated_at_ms FROM release_records WHERE release_id = ?`, releaseID,
+	))
+}
+
+const deploySnapshotSelectCols = `SELECT snapshot_id, workflow_id, release_id, repo_id, strategy, state,
+	pre_deploy_ref_sha, target_ref_sha, expected_version, targets_backup_json, swap_epoch_sec, pre_restarts,
+	health_report_json, rollback_report_json, started_at_ms, completed_at_ms FROM deploy_snapshots`
+
+func scanDeploySnapshot(s rowScanner) (DeploySnapshot, error) {
+	var d DeploySnapshot
+	err := s.Scan(
+		&d.SnapshotID, &d.WorkflowID, &d.ReleaseID, &d.RepoID, &d.Strategy, &d.State,
+		&d.PreDeployRefSHA, &d.TargetRefSHA, &d.ExpectedVersion, &d.TargetsBackupJSON, &d.SwapEpochSec,
+		&d.PreRestarts, &d.HealthReportJSON, &d.RollbackReportJSON, &d.StartedAtMs, &d.CompletedAtMs,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return DeploySnapshot{}, ErrNotFound
+	}
+	return d, err
+}
+
+// CreateDeploySnapshot inserts a new deploy snapshot ledger row.
+func (s *Store) CreateDeploySnapshot(snap DeploySnapshot, nowMs int64) (DeploySnapshot, error) {
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+	if strings.TrimSpace(snap.SnapshotID) == "" {
+		snap.SnapshotID = NewID("dep")
+	}
+	if strings.TrimSpace(snap.State) == "" {
+		snap.State = defaultDeploySnapshotState
+	}
+	if snap.StartedAtMs <= 0 {
+		snap.StartedAtMs = nowMs
+	}
+	tx, err := s.writer.BeginTx(context.Background(), nil)
+	if err != nil {
+		return DeploySnapshot{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err = tx.Exec(
+		`INSERT INTO deploy_snapshots(snapshot_id, workflow_id, release_id, repo_id, strategy, state,
+			pre_deploy_ref_sha, target_ref_sha, expected_version, targets_backup_json, swap_epoch_sec, pre_restarts,
+			health_report_json, rollback_report_json, started_at_ms, completed_at_ms)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		snap.SnapshotID, snap.WorkflowID, snap.ReleaseID, snap.RepoID, snap.Strategy, snap.State,
+		snap.PreDeployRefSHA, snap.TargetRefSHA, snap.ExpectedVersion, snap.TargetsBackupJSON, snap.SwapEpochSec,
+		snap.PreRestarts, snap.HealthReportJSON, snap.RollbackReportJSON, snap.StartedAtMs, snap.CompletedAtMs,
+	); err != nil {
+		return DeploySnapshot{}, err
+	}
+	saved, err := scanDeploySnapshot(tx.QueryRow(deploySnapshotSelectCols+` WHERE snapshot_id = ?`, snap.SnapshotID))
+	if err != nil {
+		return DeploySnapshot{}, err
+	}
+	if err = tx.Commit(); err != nil {
+		return DeploySnapshot{}, err
+	}
+	return saved, nil
+}
+
+// UpdateDeploySnapshot merges non-zero fields from snap into the persisted snapshot row.
+func (s *Store) UpdateDeploySnapshot(snap DeploySnapshot, nowMs int64) (DeploySnapshot, error) {
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+	if strings.TrimSpace(snap.SnapshotID) == "" {
+		return DeploySnapshot{}, errors.New("snapshot_id is required")
+	}
+	tx, err := s.writer.BeginTx(context.Background(), nil)
+	if err != nil {
+		return DeploySnapshot{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	existing, err := scanDeploySnapshot(tx.QueryRow(deploySnapshotSelectCols+` WHERE snapshot_id = ?`, snap.SnapshotID))
+	if err != nil {
+		return DeploySnapshot{}, err
+	}
+	merged := existing
+	if strings.TrimSpace(snap.WorkflowID) != "" {
+		merged.WorkflowID = snap.WorkflowID
+	}
+	if strings.TrimSpace(snap.ReleaseID) != "" {
+		merged.ReleaseID = snap.ReleaseID
+	}
+	if strings.TrimSpace(snap.RepoID) != "" {
+		merged.RepoID = snap.RepoID
+	}
+	if strings.TrimSpace(snap.Strategy) != "" {
+		merged.Strategy = snap.Strategy
+	}
+	if strings.TrimSpace(snap.State) != "" {
+		merged.State = snap.State
+	}
+	if strings.TrimSpace(snap.PreDeployRefSHA) != "" {
+		merged.PreDeployRefSHA = snap.PreDeployRefSHA
+	}
+	if strings.TrimSpace(snap.TargetRefSHA) != "" {
+		merged.TargetRefSHA = snap.TargetRefSHA
+	}
+	if strings.TrimSpace(snap.ExpectedVersion) != "" {
+		merged.ExpectedVersion = snap.ExpectedVersion
+	}
+	if strings.TrimSpace(snap.TargetsBackupJSON) != "" {
+		merged.TargetsBackupJSON = snap.TargetsBackupJSON
+	}
+	if snap.SwapEpochSec > 0 {
+		merged.SwapEpochSec = snap.SwapEpochSec
+	}
+	if snap.PreRestarts > 0 {
+		merged.PreRestarts = snap.PreRestarts
+	}
+	if strings.TrimSpace(snap.HealthReportJSON) != "" {
+		merged.HealthReportJSON = snap.HealthReportJSON
+	}
+	if strings.TrimSpace(snap.RollbackReportJSON) != "" {
+		merged.RollbackReportJSON = snap.RollbackReportJSON
+	}
+	if snap.StartedAtMs > 0 {
+		merged.StartedAtMs = snap.StartedAtMs
+	}
+	if snap.CompletedAtMs > 0 {
+		merged.CompletedAtMs = snap.CompletedAtMs
+	}
+	if _, err = tx.Exec(
+		`UPDATE deploy_snapshots
+		 SET workflow_id = ?, release_id = ?, repo_id = ?, strategy = ?, state = ?, pre_deploy_ref_sha = ?,
+		     target_ref_sha = ?, expected_version = ?, targets_backup_json = ?, swap_epoch_sec = ?, pre_restarts = ?,
+		     health_report_json = ?, rollback_report_json = ?, started_at_ms = ?, completed_at_ms = ?
+		 WHERE snapshot_id = ?`,
+		merged.WorkflowID, merged.ReleaseID, merged.RepoID, merged.Strategy, merged.State, merged.PreDeployRefSHA,
+		merged.TargetRefSHA, merged.ExpectedVersion, merged.TargetsBackupJSON, merged.SwapEpochSec, merged.PreRestarts,
+		merged.HealthReportJSON, merged.RollbackReportJSON, merged.StartedAtMs, merged.CompletedAtMs, merged.SnapshotID,
+	); err != nil {
+		return DeploySnapshot{}, err
+	}
+	saved, err := scanDeploySnapshot(tx.QueryRow(deploySnapshotSelectCols+` WHERE snapshot_id = ?`, merged.SnapshotID))
+	if err != nil {
+		return DeploySnapshot{}, err
+	}
+	if err = tx.Commit(); err != nil {
+		return DeploySnapshot{}, err
+	}
+	return saved, nil
+}
+
+// ListIncompleteDeploySnapshots lists deploy snapshots that have not reached a clean terminal state.
+func (s *Store) ListIncompleteDeploySnapshots(limit int) ([]DeploySnapshot, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := s.reader.Query(
+		deploySnapshotSelectCols+` WHERE state NOT IN (?, ?) ORDER BY started_at_ms ASC LIMIT ?`,
+		PRDeployStateSucceeded, PRDeployStateRolledBack, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []DeploySnapshot
+	for rows.Next() {
+		d, err := scanDeploySnapshot(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, nil
+}

@@ -96,9 +96,14 @@ func ProbeRepo(ctx context.Context, repoPath string) RepoProbe {
 	return probe
 }
 
-// Run executes deterministic host & repository readiness checks so users never hit silent failures.
+// Run executes deterministic host & repository readiness checks for every enabled repo so users never hit silent failures.
 func Run(ctx context.Context, cfg config.Config) Report {
-	probe := ProbeRepo(ctx, cfg.Repo.Path)
+	effective := cfg.EffectiveRepos()
+	primaryPath := cfg.Repo.Path
+	if len(effective) > 0 {
+		primaryPath = effective[0].Path
+	}
+	probe := ProbeRepo(ctx, primaryPath)
 	rep := Report{OverallOK: true, Probe: probe}
 
 	add := func(item CheckItem) {
@@ -126,26 +131,14 @@ func Run(ctx context.Context, cfg config.Config) Report {
 		}
 	}
 
-	// 2. Target repository is a valid Git repository
-	cmdRepo := exec.CommandContext(ctx, "git", "-C", cfg.Repo.Path, "rev-parse", "--is-inside-work-tree")
-	if out, err := cmdRepo.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "true" {
-		add(CheckItem{Name: "repo_git", Status: StatusFail, Detail: cfg.Repo.Path + " is not a Git repository", Remediation: "Run inside a Git repo or set repo.path in nightwatch.toml"})
-	} else {
-		detail := fmt.Sprintf("valid Git repo (%s, stack=%s)", cfg.Repo.Path, probe.Stack)
-		if probe.RemoteRepoSlug != "" {
-			detail += ", origin=" + probe.RemoteRepoSlug
-		}
-		add(CheckItem{Name: "repo_git", Status: StatusPass, Detail: detail})
-	}
-
-	// 3. External StateDir isolation (Invariant 1)
+	// 2. Config invariants & external StateDir isolation (Invariant 1)
 	if err := cfg.NormalizeAndValidate(); err != nil {
-		add(CheckItem{Name: "config_invariants", Status: StatusFail, Detail: err.Error(), Remediation: "Ensure daemon.state_dir is outside repo.path"})
+		add(CheckItem{Name: "config_invariants", Status: StatusFail, Detail: err.Error(), Remediation: "Ensure daemon.state_dir is outside every repo.path and deploy health probes are declared"})
 	} else {
-		add(CheckItem{Name: "state_isolation", Status: StatusPass, Detail: fmt.Sprintf("state_dir=%s (outside repo tree, autonomy_mode=%s)", cfg.Daemon.StateDir, cfg.Daemon.AutonomyMode)})
+		add(CheckItem{Name: "state_isolation", Status: StatusPass, Detail: fmt.Sprintf("state_dir=%s (outside repo trees, autonomy_mode=%s, enabled_repos=%d)", cfg.Daemon.StateDir, cfg.Daemon.AutonomyMode, len(effective))})
 	}
 
-	// 4. Configured Agent Engine availability
+	// 3. Configured Agent Engine availability (global)
 	switch strings.ToLower(cfg.Agent.Engine) {
 	case "exec":
 		if strings.TrimSpace(cfg.Agent.Command) == "" {
@@ -169,32 +162,70 @@ func Run(ctx context.Context, cfg config.Config) Report {
 		}
 	}
 
-	// 5. Verification Gate command sanity
-	if strings.HasPrefix(strings.TrimSpace(cfg.Gate.VerifyCmd), "make") {
-		if _, err := os.Stat(filepath.Join(cfg.Repo.Path, "Makefile")); err != nil {
-			add(CheckItem{Name: "verification_gate", Status: StatusWarn, Detail: "verify_cmd uses 'make' but no Makefile found in repo root", Remediation: fmt.Sprintf("Add a Makefile or set gate.verify_cmd = %q", probe.RecommendedGate)})
-		} else {
-			add(CheckItem{Name: "verification_gate", Status: StatusPass, Detail: fmt.Sprintf("verify_cmd=%q (baseline_check=%v, protected_paths=%d)", cfg.Gate.VerifyCmd, cfg.Gate.BaselineCheck, len(cfg.Gate.ProtectedPaths))})
+	// 4. Per-repo readiness checks (repo git, verification gate, playbooks, deploy admission)
+	multi := len(cfg.Repos) > 0
+	for _, repo := range effective {
+		rc := cfg
+		if effCfg, err := cfg.RuntimeConfigForRepo(repo.RepoID()); err == nil {
+			rc = effCfg
 		}
-	} else {
-		add(CheckItem{Name: "verification_gate", Status: StatusPass, Detail: fmt.Sprintf("verify_cmd=%q (baseline_check=%v)", cfg.Gate.VerifyCmd, cfg.Gate.BaselineCheck)})
-	}
+		suffix := ""
+		if multi {
+			suffix = ":" + repo.Name
+		}
 
-	// 6. Repo Playbooks discovery
-	pbDir := cfg.Repo.PlaybooksDir
-	if !filepath.IsAbs(pbDir) {
-		pbDir = filepath.Join(cfg.Repo.Path, pbDir)
-	}
-	if entries, err := os.ReadDir(pbDir); err == nil {
-		mdCount := 0
-		for _, e := range entries {
-			if !e.IsDir() && strings.HasSuffix(e.Name(), ".md") {
-				mdCount++
+		cmdRepo := exec.CommandContext(ctx, "git", "-C", repo.Path, "rev-parse", "--is-inside-work-tree")
+		if out, err := cmdRepo.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "true" {
+			add(CheckItem{Name: "repo_git" + suffix, Status: StatusFail, Detail: repo.Path + " is not a Git repository", Remediation: "Run inside a Git repo or set repo.path in nightwatch.toml"})
+		} else {
+			probeRepo := probe
+			if multi {
+				probeRepo = ProbeRepo(ctx, repo.Path)
 			}
+			detail := fmt.Sprintf("valid Git repo (%s, stack=%s)", repo.Path, probeRepo.Stack)
+			if probeRepo.RemoteRepoSlug != "" {
+				detail += ", origin=" + probeRepo.RemoteRepoSlug
+			}
+			add(CheckItem{Name: "repo_git" + suffix, Status: StatusPass, Detail: detail})
 		}
-		add(CheckItem{Name: "playbooks", Status: StatusPass, Detail: fmt.Sprintf("%d repo playbook(s) discovered under %s (host-firewalled)", mdCount, cfg.Repo.PlaybooksDir)})
-	} else {
-		add(CheckItem{Name: "playbooks", Status: StatusPass, Detail: "no optional repo playbooks directory (using host nightwatch.toml defaults)"})
+
+		if strings.HasPrefix(strings.TrimSpace(rc.Gate.VerifyCmd), "make") {
+			if _, err := os.Stat(filepath.Join(repo.Path, "Makefile")); err != nil {
+				add(CheckItem{Name: "verification_gate" + suffix, Status: StatusWarn, Detail: "verify_cmd uses 'make' but no Makefile found in repo root", Remediation: fmt.Sprintf("Add a Makefile or set gate.verify_cmd = %q", probe.RecommendedGate)})
+			} else {
+				add(CheckItem{Name: "verification_gate" + suffix, Status: StatusPass, Detail: fmt.Sprintf("verify_cmd=%q (baseline_check=%v, protected_paths=%d)", rc.Gate.VerifyCmd, rc.Gate.BaselineCheck, len(rc.Gate.ProtectedPaths))})
+			}
+		} else {
+			add(CheckItem{Name: "verification_gate" + suffix, Status: StatusPass, Detail: fmt.Sprintf("verify_cmd=%q (baseline_check=%v)", rc.Gate.VerifyCmd, rc.Gate.BaselineCheck)})
+		}
+
+		pbDir := repo.PlaybooksDir
+		if !filepath.IsAbs(pbDir) {
+			pbDir = filepath.Join(repo.Path, pbDir)
+		}
+		if entries, err := os.ReadDir(pbDir); err == nil {
+			mdCount := 0
+			for _, e := range entries {
+				if !e.IsDir() && strings.HasSuffix(e.Name(), ".md") {
+					mdCount++
+				}
+			}
+			add(CheckItem{Name: "playbooks" + suffix, Status: StatusPass, Detail: fmt.Sprintf("%d repo playbook(s) discovered under %s (host-firewalled)", mdCount, repo.PlaybooksDir)})
+		} else {
+			add(CheckItem{Name: "playbooks" + suffix, Status: StatusPass, Detail: "no optional repo playbooks directory (using host nightwatch.toml defaults)"})
+		}
+
+		if repo.Deploy.Enabled {
+			soak := repo.Healthcheck.SoakSec
+			if repo.Deploy.SoakSec > soak {
+				soak = repo.Deploy.SoakSec
+			}
+			probeKind := "http_url"
+			if strings.TrimSpace(repo.Healthcheck.HTTPURL) == "" {
+				probeKind = "probe_cmd"
+			}
+			add(CheckItem{Name: "deploy_admission" + suffix, Status: StatusPass, Detail: fmt.Sprintf("deploy.enabled=true with %s health probe (soak_sec=%d)", probeKind, soak)})
+		}
 	}
 
 	return rep

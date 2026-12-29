@@ -19,6 +19,7 @@ import (
 	"github.com/dorokuma/nightwatch/internal/delivery"
 	"github.com/dorokuma/nightwatch/internal/doctor"
 	"github.com/dorokuma/nightwatch/internal/ingest"
+	"github.com/dorokuma/nightwatch/internal/netutil"
 	"github.com/dorokuma/nightwatch/internal/store"
 )
 
@@ -291,6 +292,7 @@ func cmdEmit(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("emit", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	cfgPath := fs.String("config", "", "path to nightwatch.toml")
+	repoFlag := fs.String("repo", "", "optional repository name for multi-repo configs")
 	source := fs.String("source", "ci_failure", "event source kind (ci_failure, runtime_log, pr_review, local_check)")
 	branch := fs.String("branch", "", "target git branch")
 	commitSHA := fs.String("commit", "", "commit SHA")
@@ -303,7 +305,7 @@ func cmdEmit(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	_, st, sup, err := openRuntime(*cfgPath)
+	cfg, st, sup, err := openRuntime(*cfgPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -320,7 +322,7 @@ func cmdEmit(args []string, stdout, stderr io.Writer) int {
 		logData = string(b)
 	}
 
-	out, err := sup.SubmitEvent(context.Background(), ingest.TriggerEvent{
+	ev := ingest.TriggerEvent{
 		SourceKind:    *source,
 		Branch:        *branch,
 		CommitSHA:     *commitSHA,
@@ -329,7 +331,20 @@ func cmdEmit(args []string, stdout, stderr io.Writer) int {
 		Title:         *title,
 		ExceptionType: *excType,
 		RawLog:        logData,
-	})
+	}
+	if strings.TrimSpace(*repoFlag) != "" {
+		r, rErr := resolveCLIRepo(cfg, *repoFlag)
+		if rErr != nil {
+			fmt.Fprintf(stderr, "error: %v\n", rErr)
+			return 1
+		}
+		ev.RepoID = r.RepoID()
+		ev.RepoRoot = r.Path
+		if strings.TrimSpace(ev.Branch) == "" {
+			ev.Branch = r.DefaultBranch
+		}
+	}
+	out, err := sup.SubmitEvent(context.Background(), ev)
 	if err != nil {
 		fmt.Fprintf(stderr, "error submitting event: %v\n", err)
 		return 1
@@ -462,6 +477,9 @@ func cmdTelegram(args []string, stdout, stderr io.Writer) int {
 		ChatID:     cfg.Delivery.Telegram.ChatID,
 		APIBaseURL: cfg.Delivery.Telegram.APIBaseURL,
 	}
+	if len(cfg.Network.ProxyFallbackChain) > 0 {
+		tc.Client = netutil.NewHTTPClient(cfg.Network.ProxyConfig(), 12*time.Second)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	_ = tc.RegisterCommands(ctx)
@@ -478,6 +496,7 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	cfgPath := fs.String("config", "", "path to nightwatch.toml")
+	repoFlag := fs.String("repo", "", "optional repository name for multi-repo configs")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -490,17 +509,36 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 	}
 	defer st.Close()
 
-	stats, err := st.Stats(time.Now().UnixMilli())
+	nowMs := time.Now().UnixMilli()
+	stats, err := st.Stats(nowMs)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
 	scorecard, _ := st.ShadowScorecard()
-	apMetrics, _ := st.AutopilotMetrics(cfg.RepoID(), time.Now().UnixMilli())
+	selectedName := cfg.Repo.Name
+	selectedPath := cfg.Repo.Path
+	metricsRepoID := cfg.RepoID()
+	multi := len(cfg.Repos) > 0
+	if multi {
+		metricsRepoID = ""
+	}
+	if strings.TrimSpace(*repoFlag) != "" {
+		r, rErr := resolveCLIRepo(cfg, *repoFlag)
+		if rErr != nil {
+			fmt.Fprintf(stderr, "error: %v\n", rErr)
+			return 1
+		}
+		selectedName = r.Name
+		selectedPath = r.Path
+		metricsRepoID = r.RepoID()
+	}
+	apMetrics, _ := st.AutopilotMetrics(metricsRepoID, nowMs)
 	if *asJSON {
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(map[string]any{
+			"repo":              selectedName,
 			"stats":             stats,
 			"shadow_scorecard":  scorecard,
 			"autopilot_metrics": apMetrics,
@@ -509,7 +547,13 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 		})
 		return 0
 	}
-	fmt.Fprintf(stdout, "Nightwatch Status — %s (%s)\n", cfg.Repo.Name, cfg.Repo.Path)
+	fmt.Fprintf(stdout, "Nightwatch Status — %s (%s)\n", selectedName, selectedPath)
+	if multi && strings.TrimSpace(*repoFlag) == "" {
+		for _, r := range cfg.EffectiveRepos() {
+			rm, _ := st.AutopilotMetrics(r.RepoID(), nowMs)
+			fmt.Fprintf(stdout, "  Repo %-18s : %d landed, %d rolled back, %d memories\n", r.Name, rm.TotalAutoApplied, rm.TotalRolledBack, rm.PositiveMemories+rm.NegativeMemories)
+		}
+	}
 	fmt.Fprintf(stdout, "  Autonomy Mode      : %s (paused=%v)\n", sup.EffectiveAutonomyMode(), sup.IsPaused())
 	fmt.Fprintf(stdout, "  State DB           : %s\n", cfg.DBPath())
 	fmt.Fprintf(stdout, "  Debounce Buckets   : %d\n", stats.ActiveBuckets)
@@ -556,10 +600,35 @@ func cmdMode(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func resolveCLIRepo(cfg config.Config, repoName string) (config.RepoTargetConfig, error) {
+	name := strings.TrimSpace(repoName)
+	if name == "" {
+		eff := cfg.EffectiveRepos()
+		if len(eff) == 1 {
+			return eff[0], nil
+		}
+		if len(eff) == 0 {
+			return config.RepoTargetConfig{}, errors.New("no enabled repositories configured")
+		}
+		return config.RepoTargetConfig{}, errors.New("multiple repositories configured; pass --repo <name>")
+	}
+	if r, ok := cfg.RepoByName(name); ok {
+		return r, nil
+	}
+	if r, ok := cfg.RepoByID(name); ok {
+		return r, nil
+	}
+	if r, ok := cfg.RepoBySlug(name); ok {
+		return r, nil
+	}
+	return config.RepoTargetConfig{}, fmt.Errorf("unknown repo %q", name)
+}
+
 func cmdMemory(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("memory", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	cfgPath := fs.String("config", "", "path to nightwatch.toml")
+	repoFlag := fs.String("repo", "", "optional repository name for multi-repo configs")
 	limit := fs.Int("limit", 15, "max episodic memory entries")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
@@ -571,7 +640,19 @@ func cmdMemory(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer st.Close()
-	entries, err := st.ListFixMemory(cfg.RepoID(), *limit)
+	repoID := cfg.RepoID()
+	if len(cfg.Repos) > 0 {
+		repoID = ""
+	}
+	if strings.TrimSpace(*repoFlag) != "" {
+		r, rErr := resolveCLIRepo(cfg, *repoFlag)
+		if rErr != nil {
+			fmt.Fprintf(stderr, "error: %v\n", rErr)
+			return 1
+		}
+		repoID = r.RepoID()
+	}
+	entries, err := st.ListFixMemory(repoID, *limit)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -636,20 +717,30 @@ func cmdCards(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("cards", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	cfgPath := fs.String("config", "", "path to nightwatch.toml")
+	repoFlag := fs.String("repo", "", "optional repository name filter")
 	status := fs.String("status", "PENDING", "filter card status (PENDING or ALL)")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 
-	_, st, _, err := openRuntime(*cfgPath)
+	cfg, st, _, err := openRuntime(*cfgPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
 	defer st.Close()
 
-	cards, err := st.ListCards(strings.ToUpper(*status), 50)
+	repoID := ""
+	if strings.TrimSpace(*repoFlag) != "" {
+		r, rErr := resolveCLIRepo(cfg, *repoFlag)
+		if rErr != nil {
+			fmt.Fprintf(stderr, "error: %v\n", rErr)
+			return 1
+		}
+		repoID = r.RepoID()
+	}
+	cards, err := st.ListCardsForRepo(repoID, strings.ToUpper(*status), 50)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -902,6 +993,8 @@ func cmdCircuitReset(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("circuit-reset", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	cfgPath := fs.String("config", "", "path to nightwatch.toml")
+	repoFlag := fs.String("repo", "", "optional repository name filter")
+	allFlag := fs.Bool("all", false, "reset circuits for all enabled repositories (required in multi-repo mode without --repo)")
 	fp := fs.String("fingerprint", "", "optional specific fault fingerprint (empty resets all for repo)")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -912,7 +1005,35 @@ func cmdCircuitReset(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer st.Close()
-	if err := st.ResetCircuit(cfg.RepoID(), *fp, time.Now().UnixMilli()); err != nil {
+	nowMs := time.Now().UnixMilli()
+	if strings.TrimSpace(*repoFlag) != "" {
+		r, rErr := resolveCLIRepo(cfg, *repoFlag)
+		if rErr != nil {
+			fmt.Fprintf(stderr, "error: %v\n", rErr)
+			return 1
+		}
+		if err := st.ResetCircuit(r.RepoID(), *fp, nowMs); err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		fmt.Fprintln(stdout, "Reset fingerprint circuit breaker(s).")
+		return 0
+	}
+	if cfg.IsMultiRepo() && !*allFlag {
+		fmt.Fprintln(stderr, "error: multi-repo circuit-reset requires --repo <name> or --all")
+		return 1
+	}
+	if cfg.IsMultiRepo() || *allFlag {
+		for _, r := range cfg.EffectiveRepos() {
+			if err := st.ResetCircuit(r.RepoID(), *fp, nowMs); err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return 1
+			}
+		}
+		fmt.Fprintln(stdout, "Reset fingerprint circuit breaker(s).")
+		return 0
+	}
+	if err := st.ResetCircuit(cfg.RepoID(), *fp, nowMs); err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
