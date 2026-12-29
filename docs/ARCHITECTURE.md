@@ -74,14 +74,14 @@ nightwatch/
 ├── internal/
 │   ├── config/              # TOML 声明式配置解析、环境变量密钥注入、四级自治模式（shadow/diagnose/propose/autopilot）与安全边界校验
 │   ├── ingest/              # 污点清洗、五层防自激漏斗、抗行号漂移指纹、原生 GitHub/Sentry/GitLab Webhook 验签解析
-│   ├── watcher/             # 零人工主动感知器（隔离 Worktree HealthProbe、偏移持久化 LogTail、免公网 IP GitHub Actions 轮询）
+│   ├── watcher/             # 零人工主动感知器（隔离 Worktree HealthProbe、偏移持久化 LogTail、GitHub Actions 轮询、v0.2 ETag GitHub PR 轮询）
 │   ├── playbook/            # 仓库级 .nightwatch/playbooks/*.md 声明式 Playbook 解析与宿主安全防火墙（只紧不松，永不可提权至 autopilot）
 │   ├── policy/              # 纯确定性 Autopilot 策略与量化风险评分引擎（0..100 分值、路径防火墙、爆炸半径、速率上限、评审阈值）
 │   ├── store/               # SQLite WAL 单写多读池、防抖桶、耐用 FSM、步骤账本、情景修复记忆（fix_memory）、自动合入台账与自动维护
 │   ├── worktree/            # 外部游离 Git Worktree、-pgid 执行器、Bors 最新基线内存合并复验、Post-Apply 独立验证、三路无损合入与秒级撤回
 │   ├── agent/               # AgentEngine 窄接口 + agy/pig/pi/claude/codex/exec + 跨引擎自动容灾（FallbackEngine）+ 只读对抗 Diff 评审
 │   ├── gate/                # Pre-Gate 受保护路径审计、多次连绿防抖执行（verify_repeats）、Secret Scrubber、Post-Gate 防作弊与 4D 震荡检测
-│   ├── delivery/            # 五段式决策卡片、富格式 Telegram HTML 卡片、ForceReply Refine、全套斜杠指令（含 /digest /memory）与长轮询控制面
+│   ├── delivery/            # 五段式决策卡片、富格式 Telegram HTML 卡片、Forum Topics + 高密度 PR 决策卡 + 隔离意图分类器、ForceReply Refine、全套斜杠指令（含 /prs /digest /memory）与长轮询控制面
 │   ├── doctor/              # 宿主机与仓库确定性体检（Git >= 2.38、agy/pig 引擎探测、门禁校验、栈自动探测）
 │   └── daemon/              # 无头主调度循环、基线抖动盾、8 环零介入 Autopilot 闭环编排（含 Post-Apply 自动回滚）、定时维护与低噪日报
 └── docs/                    # 调研报告 (research/01..06)、架构决策记录 (adr/0001..0004) 与本文档
@@ -156,6 +156,15 @@ nightwatch/
   2. `WebhookChannel`：遵循 Standard Webhooks 规范（`webhook-id`、`webhook-timestamp`、`v1,<Base64 HMAC-SHA256>` 原始字节流签名与入站 300s 防重放验签）；
   3. `TelegramChannel`：HTML 等宽 Diff 卡片 + `< 64 Bytes` 紧凑 `callback_data`（`nw:<act>:<short_id>:<rev>`）Inline Keyboard + 原地按钮刷新。
 - **守护主循环（`daemon.Supervisor`）**：统一协调启动孤儿恢复、防抖桶定时刷出、有界 Worker 池（支持 `context.CancelFunc` 实时响应 `Supersede` 撤单）、租约心跳续期与入站 HTTP HMAC Webhook Server。
+- **v0.2 Phase 2A PR 控制面**：`internal/watcher/github_prs.go` 使用 `netutil.NewHTTPClient` 代理回退链与 Read-PAT（`ResolveGitHubReadToken`，绝不回退写 token），通过 SQLite cursor `watcher:github_prs:etag:<repoID>` 发送 `If-None-Match` 并在 `HTTP 304` 零开销返回；`per_page=50` 分页（`Link: rel="next"`，上限 5 页）、过滤 Draft 与 Labels、按 `author_association` + fork 判定 `IsExternal`，完整列表下消失的 PR 经单查 `GET /repos/<slug>/pulls/<number>` 确证 `state == "closed"` 后触发 `CLOSED_UPSTREAM`。
+  Forum Topics 参数：`[delivery.telegram] forum_topics_enabled`、`general_thread_id`、`close_topic_after_hours=24`、`max_msgs_per_minute=20`；`CreateForumTopic`/`EditForumTopic`/`CloseForumTopic`/`ReopenForumTopic` 与 `SendHTMLInThread`/`SendDocumentInThread` 均走滑动窗口限流与 HTTP 429 `parameters.retry_after` 有界退避（≤3 次、单次 ≤30s）。每张 PR 决策卡按钮门控硬编码于 Go 严格状态白名单：`AWAITING_TG_DECISION` 按 `ParseError`/`ProtectedPathsHit`/`MustFix`/waiver 门控渲染（解析错误或保护路径命中仅 `px`）、`BLOCKED_PROTECTED_PATH` 仅 `px`、`DEPLOYED` 仅 `pd`、`PREPARING_WORKTREE`/`PRE_GATE_CHECK`/`AUDITING`/`REFINING` 仅 `pk`、其余全部状态返回 `nil`；自然语言批准意图仅弹预填 1-tap Inline 确认按钮，绝不直接改写状态。审计卡控在 `ApplyPRDecisionCASWithGuard` 的单一 `BEGIN IMMEDIATE` 事务内原子重读并重跑 `AuditReportJSON`/`GoGateEvidenceJSON` 门控，解析失败或保护路径命中或 `verify_passed=false` 一律 Fail-Closed。
+
+### 3.7 多仓 Watcher 继承、过滤红线与凭据隔离
+
+- **`log_tail.paths` 不继承**：v0.2 `[[repos]]` 多仓模式下全局 `[watchers.log_tail].paths` 不会自动 fan-out 到各仓；必须逐仓在 `[[repos.watchers.log_tail]]` 显式声明 `paths`，避免把 A 仓日志路径当作 B 仓游标读取。v0.1 单仓模式保持原样。
+- **`github_actions.repo` 全局非空时仅匹配归一化等值仓**：多仓下若只设全局 `repo`，只有 `remote_repo` 归一化后与它等值（忽略协议/`.git`/大小写）的仓构建 `GitHubActionsPoller`；其它仓必须显式设置 `[[repos.watchers.github_actions]].repo`。
+- **`github_prs` 独立按仓配置**：仅 `pr_poll.enabled = true` 且 `remote_repo` 非空的仓构建 `GitHubPRPoller`；`interval_sec < 5` 或缺少 `remote_repo` Fail-Closed。
+- **凭据隔离**：Phase 2A 已交付并经测试固化 `worktree.IsolatedGitEnv`：按 `strings.ToUpper(key)` 大小写不敏感强剥离宿主机 `GIT_CONFIG_*`、`GH_*`、`GITHUB_*`、`SSH_*` 与 `GIT_DIR`、`GIT_WORK_TREE`、`GIT_INDEX_FILE`、`GIT_OBJECT_DIRECTORY`、`GIT_ALTERNATE_OBJECT_DIRECTORIES`、`GIT_COMMON_DIR`、`GIT_SSH`、`GIT_SSH_COMMAND`、`GIT_ASKPASS`、`GIT_TERMINAL_PROMPT`、`GIT_CREDENTIAL_HELPER`、`GIT_CONFIG_PARAMETERS`，仅注入干净强制值 `GIT_CONFIG_GLOBAL=/dev/null`、`GIT_CONFIG_SYSTEM=/dev/null`、`GIT_CONFIG_COUNT=0`、`GIT_TERMINAL_PROMPT=0`、独立 `0700` `GH_CONFIG_DIR`，并通过 `0700` 一次性 `GIT_ASKPASS` 脚本传递读 token（绝不拼入 CLI 参数或 remote URL）；Windows 上带 token 时直接报错拒绝构造无转义 `.bat` 脚本。Phase 2B/3 将把 `IsolatedGitEnv` 全面接入 PR 拉取/合并/发版子进程；当前 v0.1 `worktree.GHPRPublisher` 仍维持旧兼容路径，尚未全面接入该隔离环境。`config.CollectSecretValues` 汇总所有显式密钥供日志脱敏。
 
 ---
 

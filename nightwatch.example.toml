@@ -128,15 +128,16 @@ only_on_head_change = true       # 0 CPU waste when HEAD has not moved
 [watchers.log_tail]
 enabled = false                  # Offset-persisted runtime log tailer (handles log rotation)
 interval_sec = 10
-paths = []                       # e.g. ["/var/log/my-service/error.log"]
+paths = []                       # Multi-repo red line: MUST be declared explicitly per [[repos.watchers.log_tail]]; global paths are inherited only in v0.1 single-repo mode.
 error_pattern = "(?i)(panic:|fatal:|exception|traceback|\\bERROR\\b|\\bFAIL\\b)"
 
 [watchers.github_actions]
 enabled = false                  # Zero-NAT outbound GitHub Actions failure poller
 interval_sec = 60
-repo = ""                        # Defaults to repo.remote_repo ("owner/repo")
+repo = ""                        # Multi-repo red line: when globally non-empty this is a SINGLE target matched only by normalized owner/repo equality against repos[].remote_repo; never fan out to unrelated repos. Per-repo override via [[repos.watchers.github_actions]].
 branch = ""
 token = ""                       # Or set NIGHTWATCH_GITHUB_TOKEN / GITHUB_TOKEN env var
+api_base_url = "https://api.github.com"
 
 [delivery.jsonl]
 enabled = true
@@ -154,3 +155,37 @@ allowed_user_ids = []           # REQUIRED for Telegram control (fail-closed whe
 long_polling = true             # Zero-public-IP bidirectional control plane via outbound getUpdates
 poll_timeout_sec = 15
 live_progress = true            # Edit one single silent progress message in-place into the final Decision Card
+forum_topics_enabled = false    # v0.2 Phase 2A: one Telegram Forum Topic per PR (CreateForumTopic / EditForumTopic / CloseForumTopic / ReopenForumTopic); REQUIRED true (fail-closed) when any [repos.pr_poll].enabled=true and Telegram is enabled
+general_thread_id = 0           # Optional General topic message_thread_id
+close_topic_after_hours = 24    # Auto-close PR Forum Topic after 24h (topic_close_due_ms)
+max_msgs_per_minute = 20        # Outbound Telegram send rate limit + HTTP 429 retry_after bounded backoff (<=3 retries, <=30s)
+
+# v0.2 Phase 2A multi-repo PR example (mutually exclusive with [repo]):
+# [[repos]]
+# name = "my-service"
+# path = "."
+# default_branch = "main"
+# remote_repo = "acme/my-service"
+# [repos.pr_poll]
+# enabled = true
+# interval_sec = 60             # >= 5 when enabled; Fail-Closed without remote_repo
+# include_drafts = false
+# labels = []                   # Optional label filter (any-match)
+# api_base_url = "https://api.github.com"
+# token_env = "NIGHTWATCH_GITHUB_READ_TOKEN"  # Read-PAT only; NEVER falls back to write token
+# [repos.audit]
+# enabled = true
+# gate_tier = "auto"           # auto | A | B | C (case-insensitive)
+# max_changed_files = 80
+# max_changed_lines = 2500
+# protected_paths = []          # Monotonic union with defaults + global [gate].protected_paths
+# [repos.watchers.log_tail]
+# paths = ["/var/log/my-service/error.log"]  # MUST be explicit per repo in multi-repo mode
+
+[credentials]
+github_read_token_env = "NIGHTWATCH_GITHUB_READ_TOKEN"   # Read-PAT used by PR pollers / isolated git askpass
+github_write_token_env = "NIGHTWATCH_GITHUB_WRITE_TOKEN"  # Write-PAT strictly for release/deploy
+enforce_token_separation = true
+
+[network]
+proxy_fallback_chain = []       # Ordered proxy fallback chain (loopback bypass enforced); applied to all watchers & Telegram

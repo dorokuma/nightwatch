@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dorokuma/nightwatch/internal/store"
@@ -25,10 +26,19 @@ type TelegramInlineButton struct {
 // rich HTML Decision Cards (with deterministic trust headers & syntax-clean diffs),
 // compact <=32-byte inline callback handles, in-place progress edits, and command registration.
 type TelegramChannel struct {
-	BotToken   string
-	ChatID     string
-	APIBaseURL string
-	Client     *http.Client
+	BotToken         string
+	ChatID           string
+	APIBaseURL       string
+	Client           *http.Client
+	MaxMsgsPerMinute int
+	Max429Retries    int                                        // 0 defaults to 3 (bounded retry_after backoff)
+	MaxRetryAfterSec int                                        // 0 defaults to 30
+	SleepFn          func(context.Context, time.Duration) error // injectable for zero-delay unit tests
+
+	mu            sync.Mutex
+	sendTimes     []time.Time // sliding 60s window of outbound API requests
+	nowFn         func() time.Time
+	RateLimitWait func() // optional test hook to advance a virtual clock
 }
 
 func (t *TelegramChannel) Name() string { return "telegram" }
@@ -65,6 +75,11 @@ func (t *TelegramChannel) Deliver(ctx context.Context, card store.DecisionCard) 
 // SendHTML sends an HTML-formatted message and returns the Telegram message_id for later in-place edits.
 // Automatically falls back to plain text if Telegram returns HTTP 400 (entity parse error) so critical alerts are never dropped.
 func (t *TelegramChannel) SendHTML(ctx context.Context, chatID, htmlText string, replyMarkup any, silent bool) (int64, error) {
+	return t.SendHTMLInThread(ctx, chatID, 0, htmlText, replyMarkup, silent)
+}
+
+// SendHTMLInThread sends an HTML message into a Forum Topic (threadID=0 behaves identically to SendHTML).
+func (t *TelegramChannel) SendHTMLInThread(ctx context.Context, chatID string, threadID int64, htmlText string, replyMarkup any, silent bool) (int64, error) {
 	if chatID == "" {
 		chatID = t.ChatID
 	}
@@ -73,6 +88,9 @@ func (t *TelegramChannel) SendHTML(ctx context.Context, chatID, htmlText string,
 		"text":                     clampTelegramText(htmlText),
 		"parse_mode":               "HTML",
 		"disable_web_page_preview": true,
+	}
+	if threadID > 0 {
+		payload["message_thread_id"] = threadID
 	}
 	if silent {
 		payload["disable_notification"] = true
@@ -154,6 +172,7 @@ func (t *TelegramChannel) RegisterCommands(ctx context.Context) error {
 		{"command": "emit", "description": "Trigger a background task: /emit <problem description>"},
 		{"command": "flush", "description": "Flush pending debounce buckets & run immediately"},
 		{"command": "circuits", "description": "View OPEN fingerprint circuits & reset"},
+		{"command": "prs", "description": "List active PR workflows with 1-tap decision links"},
 		{"command": "help", "description": "Show Nightwatch Telegram Bot command reference"},
 	}
 	_, err := t.postJSON(ctx, "setMyCommands", map[string]any{"commands": commands})
@@ -174,27 +193,133 @@ func (t *TelegramChannel) SendTestPing(ctx context.Context, repoName, engineName
 	return t.SendHTML(ctx, t.ChatID, msg, nil, false)
 }
 
+func (t *TelegramChannel) now() time.Time {
+	if t.nowFn != nil {
+		return t.nowFn()
+	}
+	return time.Now()
+}
+
+// waitForSendSlot enforces a sliding 60s outbound request budget (MaxMsgsPerMinute <= 0 means unlimited).
+// A caller-supplied SleepFn MUST advance injected virtual time (or the test context must be bounded),
+// otherwise the slot loop would busy-spin on a frozen clock.
+func (t *TelegramChannel) waitForSendSlot(ctx context.Context) error {
+	limit := t.MaxMsgsPerMinute
+	if limit <= 0 {
+		return nil
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		now := t.now()
+		t.mu.Lock()
+		cutoff := now.Add(-time.Minute)
+		kept := t.sendTimes[:0]
+		for _, ts := range t.sendTimes {
+			if ts.After(cutoff) {
+				kept = append(kept, ts)
+			}
+		}
+		t.sendTimes = kept
+		if len(t.sendTimes) < limit {
+			t.sendTimes = append(t.sendTimes, now)
+			t.mu.Unlock()
+			return nil
+		}
+		wait := t.sendTimes[0].Add(time.Minute).Sub(now)
+		t.mu.Unlock()
+		if wait < time.Millisecond {
+			wait = time.Millisecond
+		}
+		if t.RateLimitWait != nil {
+			// Test hook advances a virtual clock deterministically.
+			t.RateLimitWait()
+			t.mu.Lock()
+			t.sendTimes = nil
+			t.mu.Unlock()
+			continue
+		}
+		if err := t.sleep(ctx, wait); err != nil {
+			return err
+		}
+	}
+}
+
+func (t *TelegramChannel) sleep(ctx context.Context, d time.Duration) error {
+	if t.SleepFn != nil {
+		return t.SleepFn(ctx, d)
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// retryAfterFromBody extracts parameters.retry_after from a Telegram 429 error body.
+func retryAfterFromBody(body []byte) (time.Duration, bool) {
+	var parsed struct {
+		Parameters struct {
+			RetryAfter float64 `json:"retry_after"`
+		} `json:"parameters"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil || parsed.Parameters.RetryAfter <= 0 {
+		return 0, false
+	}
+	return time.Duration(parsed.Parameters.RetryAfter * float64(time.Second)), true
+}
+
 func (t *TelegramChannel) postJSON(ctx context.Context, method string, payload any) ([]byte, error) {
+	if err := t.waitForSendSlot(ctx); err != nil {
+		return nil, err
+	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
 	}
 	endpoint := fmt.Sprintf("%s/bot%s/%s", t.apiBase(), t.BotToken, method)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
-	if err != nil {
-		return nil, err
+	maxRetries := t.Max429Retries
+	if maxRetries == 0 {
+		maxRetries = 3
 	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := t.httpClient().Do(req)
-	if err != nil {
-		return nil, err
+	maxWait := 30 * time.Second
+	if t.MaxRetryAfterSec > 0 {
+		maxWait = time.Duration(t.MaxRetryAfterSec) * time.Second
 	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return body, fmt.Errorf("telegram %s HTTP %d: %s", method, resp.StatusCode, strings.TrimSpace(string(body)))
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := t.httpClient().Do(req)
+		if err != nil {
+			return nil, err
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusTooManyRequests && attempt < maxRetries {
+			wait, ok := retryAfterFromBody(body)
+			if !ok {
+				wait = time.Second
+			}
+			if wait > maxWait {
+				wait = maxWait
+			}
+			if err := t.sleep(ctx, wait); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return body, fmt.Errorf("telegram %s HTTP %d: %s", method, resp.StatusCode, strings.TrimSpace(string(body)))
+		}
+		return body, nil
 	}
-	return body, nil
 }
 
 // RenderTelegramCardHTML renders Nightwatch's 5-section high-signal Decision Card in clean Telegram HTML.
@@ -357,8 +482,12 @@ func ParseCompactCallback(data string) (action string, target string, rev int, e
 	if err != nil || r < 0 {
 		return "", "", 0, errors.New("invalid callback revision")
 	}
+	if len(parts[2]) > 16 || len(data) > 64 {
+		return "", "", 0, errors.New("invalid compact callback length")
+	}
 	switch parts[1] {
-	case "a", "x", "m", "r", "d", "t", "u", "k", "s", "v":
+	case "a", "x", "m", "r", "d", "t", "u", "k", "s", "v",
+		"pa", "pw", "pb", "pm", "pr", "px", "pk", "pd":
 	default:
 		return "", "", 0, fmt.Errorf("unsupported callback action %q", parts[1])
 	}

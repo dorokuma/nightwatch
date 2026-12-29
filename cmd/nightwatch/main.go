@@ -21,6 +21,7 @@ import (
 	"github.com/dorokuma/nightwatch/internal/ingest"
 	"github.com/dorokuma/nightwatch/internal/netutil"
 	"github.com/dorokuma/nightwatch/internal/store"
+	"github.com/dorokuma/nightwatch/internal/watcher"
 )
 
 // version is injected at build time via `-ldflags "-X main.version=<semver>"`.
@@ -424,20 +425,27 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	fmt.Fprintf(stdout, "Nightwatch daemon started (repo=%s, engine=%s, mode=%s, db=%s)\n",
-		cfg.Repo.Name, cfg.Agent.Engine, sup.EffectiveAutonomyMode(), cfg.DBPath())
+	effRepos := cfg.EffectiveRepos()
+	repoNames := make([]string, 0, len(effRepos))
+	for _, r := range effRepos {
+		repoNames = append(repoNames, r.Name)
+	}
+	fmt.Fprintf(stdout, "Nightwatch daemon started (repos=%d [%s], engine=%s, mode=%s, db=%s)\n",
+		len(effRepos), strings.Join(repoNames, ", "), cfg.Agent.Engine, sup.EffectiveAutonomyMode(), cfg.DBPath())
 	if cfg.Delivery.Telegram.Enabled && cfg.Delivery.Telegram.LongPolling {
 		fmt.Fprintf(stdout, "  Telegram Control  : ENABLED (Zero-NAT long polling, slash commands auto-registered)\n")
 	}
+	seenWatcher := make(map[string]bool)
 	var enabledWatchers []string
-	if cfg.Watchers.HealthProbe.Enabled {
-		enabledWatchers = append(enabledWatchers, "health_probe")
+	for _, w := range watcher.BuildFromConfig(cfg, nil, st, nil) {
+		if !seenWatcher[w.Name()] {
+			seenWatcher[w.Name()] = true
+			enabledWatchers = append(enabledWatchers, w.Name())
+		}
 	}
-	if cfg.Watchers.LogTail.Enabled {
-		enabledWatchers = append(enabledWatchers, "log_tail")
-	}
-	if cfg.Watchers.GitHubActions.Enabled {
-		enabledWatchers = append(enabledWatchers, "github_actions")
+	if len(watcher.EnabledPRPollerRepos(cfg)) > 0 && !seenWatcher["github_prs"] {
+		seenWatcher["github_prs"] = true
+		enabledWatchers = append(enabledWatchers, "github_prs")
 	}
 	if len(enabledWatchers) > 0 {
 		fmt.Fprintf(stdout, "  Proactive Watchers: %s\n", strings.Join(enabledWatchers, ", "))

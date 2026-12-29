@@ -16,6 +16,7 @@ import (
 
 	"github.com/dorokuma/nightwatch/internal/config"
 	"github.com/dorokuma/nightwatch/internal/ingest"
+	"github.com/dorokuma/nightwatch/internal/netutil"
 	"github.com/dorokuma/nightwatch/internal/worktree"
 )
 
@@ -133,6 +134,10 @@ func BuildFromConfig(cfg config.Config, wt *worktree.Manager, cursors CursorStor
 					Cursors:           cursors,
 					Emit:              emit,
 				})
+				if len(cfg.Network.ProxyFallbackChain) > 0 {
+					last := out[len(out)-1].(*GitHubActionsPoller)
+					last.Client = netutil.NewHTTPClient(cfg.Network.ProxyConfig(), 12*time.Second)
+				}
 			}
 		}
 	}
