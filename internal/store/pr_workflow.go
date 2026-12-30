@@ -29,34 +29,46 @@ var (
 
 // PR workflow states (v0.2 Phase 1 durable state machine).
 const (
-	PRStateDiscovered          = "DISCOVERED"
-	PRStatePreparingWorktree   = "PREPARING_WORKTREE"
-	PRStatePreGateCheck        = "PRE_GATE_CHECK"
-	PRStateAuditing            = "AUDITING"
-	PRStateAwaitingTGAnswer    = "AWAITING_TG_ANSWER"
-	PRStateAwaitingTGDecision  = "AWAITING_TG_DECISION"
-	PRStateRefining            = "REFINING"
-	PRStateApprovedQueued      = "APPROVED_QUEUED"
-	PRStateMerging             = "MERGING"
-	PRStateReleasing           = "RELEASING"
-	PRStateDeploying           = "DEPLOYING"
-	PRStateDeployed            = "DEPLOYED"
-	PRStateBlockedProtected    = "BLOCKED_PROTECTED_PATH"
-	PRStateBlocked             = "BLOCKED"
-	PRStateRejected            = "REJECTED"
-	PRStateClosedUpstream      = "CLOSED_UPSTREAM"
-	PRStateFailed              = "FAILED"
-	PRStateCompleted           = "COMPLETED"
-	PRPromptStatusPending      = "PENDING"
-	PRPromptStatusConsumed     = "CONSUMED"
-	PRPromptStatusSuperseded   = "SUPERSEDED"
-	PRPromptStatusExpired      = "EXPIRED"
-	PRDeployStateSucceeded     = "SUCCEEDED"
-	PRDeployStateRolledBack    = "ROLLED_BACK"
-	PRReleaseStatePlanned      = "PLANNED"
-	defaultGateTier            = "C"
-	defaultMessagesJSON        = "[]"
-	defaultDeploySnapshotState = "STAGING_OK"
+	PRStateDiscovered                 = "DISCOVERED"
+	PRStatePreparingWorktree          = "PREPARING_WORKTREE"
+	PRStatePreGateCheck               = "PRE_GATE_CHECK"
+	PRStateAuditing                   = "AUDITING"
+	PRStateAwaitingTGAnswer           = "AWAITING_TG_ANSWER"
+	PRStateAwaitingTGDecision         = "AWAITING_TG_DECISION"
+	PRStateRefining                   = "REFINING"
+	PRStateApprovedQueued             = "APPROVED_QUEUED"
+	PRStateMerging                    = "MERGING"
+	PRStateReleasing                  = "RELEASING"
+	PRStateDeploying                  = "DEPLOYING"
+	PRStateDeployed                   = "DEPLOYED"
+	PRStateBlockedProtected           = "BLOCKED_PROTECTED_PATH"
+	PRStateBlocked                    = "BLOCKED"
+	PRStateRejected                   = "REJECTED"
+	PRStateClosedUpstream             = "CLOSED_UPSTREAM"
+	PRStateFailed                     = "FAILED"
+	PRStateCompleted                  = "COMPLETED"
+	PRPromptStatusPending             = "PENDING"
+	PRPromptStatusConsumed            = "CONSUMED"
+	PRPromptStatusSuperseded          = "SUPERSEDED"
+	PRPromptStatusExpired             = "EXPIRED"
+	PRDeployStateStagingOK            = "STAGING_OK"
+	PRDeployStateSnapshotted          = "SNAPSHOTTED"
+	PRDeployStateSwapped              = "SWAPPED"
+	PRDeployStateProbing              = "PROBING"
+	PRDeployStateSoaking              = "SOAKING"
+	PRDeployStateSucceeded            = "SUCCEEDED"
+	PRDeployStateRollingBack          = "ROLLING_BACK"
+	PRDeployStateRolledBack           = "ROLLED_BACK"
+	PRDeployStateRollbackFailedManual = "ROLLBACK_FAILED_MANUAL"
+	PRReleaseStatePlanned             = "PLANNED"
+	PRReleaseStateStagedLocal         = "STAGED_LOCAL"
+	PRReleaseStatePushed              = "PUSHED"
+	PRReleaseStatePublished           = "RELEASE_PUBLISHED"
+	PRReleaseStateVerified            = "VERIFIED"
+	PRReleaseStateFailed              = "FAILED"
+	defaultGateTier                   = "C"
+	defaultMessagesJSON               = "[]"
+	defaultDeploySnapshotState        = "STAGING_OK"
 )
 
 // prWorkflowNonTerminalStates are the states eligible for Head-Drift preemption.
@@ -559,12 +571,22 @@ func (s *Store) GetPRWorkflowByID(workflowID string) (PRWorkflow, error) {
 	return scanPRWorkflow(s.reader.QueryRow(prWorkflowSelectCols+` WHERE workflow_id = ?`, workflowID))
 }
 
-// ListOpenPRNumbers returns PR numbers for workflows that are still open upstream, so the
-// GitHub PR poller can double-check disappearance via a single PR GET before closing them.
+// ListOpenPRNumbers returns PR numbers for workflows that are still in pre-ship open states
+// (never MERGING/RELEASING/DEPLOYING/DEPLOYED/BLOCKED/terminal), so upstream PR closures on
+// GitHub can never overwrite an in-flight ship or strip `pd` emergency rollback from a deployed PR.
 func (s *Store) ListOpenPRNumbers(repoID string) ([]int, error) {
 	rows, err := s.reader.Query(
-		`SELECT pr_number FROM pr_workflows WHERE repo_id = ? AND state NOT IN (?, ?, ?)`,
-		repoID, PRStateRejected, PRStateClosedUpstream, PRStateCompleted,
+		`SELECT pr_number FROM pr_workflows WHERE repo_id = ? AND state IN (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		repoID,
+		PRStateDiscovered,
+		PRStatePreparingWorktree,
+		PRStatePreGateCheck,
+		PRStateAuditing,
+		PRStateAwaitingTGAnswer,
+		PRStateAwaitingTGDecision,
+		PRStateRefining,
+		PRStateApprovedQueued,
+		PRStateBlockedProtected,
 	)
 	if err != nil {
 		return nil, err
@@ -800,6 +822,59 @@ func (s *Store) ClaimNextPRWorkflow(states []string, leaseOwner string, leaseTTL
 	return wf, true, nil
 }
 
+// ClaimNextShippablePRWorkflow claims the earliest APPROVED_QUEUED workflow whose repository does
+// NOT currently hold an unexpired repo_exclusive_locks row. Skipping locked repos in SQL prevents
+// a long-running Mode B1 CI wait or emergency rollback on repo A from starving repo B and avoids
+// repetitive claim+release write-transaction churn on contended locks.
+func (s *Store) ClaimNextShippablePRWorkflow(leaseOwner string, leaseTTL time.Duration, nowMs int64) (PRWorkflow, bool, error) {
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+	if leaseTTL <= 0 {
+		leaseTTL = 5 * time.Minute
+	}
+	tx, err := s.writer.BeginTx(context.Background(), nil)
+	if err != nil {
+		return PRWorkflow{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var wfID string
+	err = tx.QueryRow(
+		`SELECT workflow_id FROM pr_workflows
+		 WHERE state = ?
+		   AND (lease_expires_at_ms = 0 OR lease_expires_at_ms <= ?)
+		   AND NOT EXISTS (
+		     SELECT 1 FROM repo_exclusive_locks l
+		     WHERE l.repo_id = pr_workflows.repo_id AND l.expires_at_ms > ?
+		   )
+		 ORDER BY created_at_ms ASC, workflow_id ASC LIMIT 1`,
+		PRStateApprovedQueued, nowMs, nowMs,
+	).Scan(&wfID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return PRWorkflow{}, false, nil
+		}
+		return PRWorkflow{}, false, err
+	}
+	if _, err = tx.Exec(
+		`UPDATE pr_workflows
+		 SET fencing_token = fencing_token + 1, lease_owner = ?, lease_expires_at_ms = ?, last_heartbeat_at_ms = ?, updated_at_ms = ?
+		 WHERE workflow_id = ?`,
+		leaseOwner, nowMs+leaseTTL.Milliseconds(), nowMs, nowMs, wfID,
+	); err != nil {
+		return PRWorkflow{}, false, err
+	}
+	wf, err := getPRWorkflowByIDTx(tx, wfID)
+	if err != nil {
+		return PRWorkflow{}, false, err
+	}
+	if err = tx.Commit(); err != nil {
+		return PRWorkflow{}, false, err
+	}
+	return wf, true, nil
+}
+
 // HeartbeatPRWorkflow renews a claimed workflow lease only when the fencing token still matches.
 func (s *Store) HeartbeatPRWorkflow(wfID string, fencingToken int64, leaseTTL time.Duration, nowMs int64) error {
 	if nowMs <= 0 {
@@ -812,6 +887,23 @@ func (s *Store) HeartbeatPRWorkflow(wfID string, fencingToken int64, leaseTTL ti
 		`UPDATE pr_workflows SET lease_expires_at_ms = ?, last_heartbeat_at_ms = ?, updated_at_ms = ?
 		 WHERE workflow_id = ? AND fencing_token = ?`,
 		nowMs+leaseTTL.Milliseconds(), nowMs, nowMs, wfID, fencingToken,
+	)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrFencingTokenMismatch
+	}
+	return nil
+}
+
+// ReleasePRWorkflowLease clears the lease on a claimed workflow when its fencing token still matches
+// (e.g. when a per-repo exclusive lock is busy and the workflow should remain immediately retryable).
+func (s *Store) ReleasePRWorkflowLease(wfID string, fencingToken int64) error {
+	res, err := s.writer.Exec(
+		`UPDATE pr_workflows SET lease_owner = '', lease_expires_at_ms = 0, updated_at_ms = ?
+		 WHERE workflow_id = ? AND fencing_token = ?`,
+		time.Now().UnixMilli(), wfID, fencingToken,
 	)
 	if err != nil {
 		return err
@@ -1170,12 +1262,12 @@ func (s *Store) AcquireRepoExclusiveLock(repoID, workflowID, operation, holderBo
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var holderWorkflow, holderBoot string
+	var holderWorkflow, holderOp, holderBoot string
 	var token, expires int64
 	err = tx.QueryRow(
-		`SELECT workflow_id, holder_boot_uuid, fencing_token, expires_at_ms FROM repo_exclusive_locks WHERE repo_id = ?`,
+		`SELECT workflow_id, operation, holder_boot_uuid, fencing_token, expires_at_ms FROM repo_exclusive_locks WHERE repo_id = ?`,
 		repoID,
-	).Scan(&holderWorkflow, &holderBoot, &token, &expires)
+	).Scan(&holderWorkflow, &holderOp, &holderBoot, &token, &expires)
 	if errors.Is(err, sql.ErrNoRows) {
 		if _, err = tx.Exec(
 			`INSERT INTO repo_exclusive_locks(repo_id, workflow_id, operation, holder_boot_uuid, fencing_token, acquired_at_ms, expires_at_ms)
@@ -1194,9 +1286,9 @@ func (s *Store) AcquireRepoExclusiveLock(repoID, workflowID, operation, holderBo
 	}
 
 	if expires > nowMs {
-		// Only the exact same workflow in the same boot process may re-enter and refresh the lease.
-		// A different boot/overlapping process must wait for expiry and take over with token+1.
-		if holderWorkflow != workflowID || holderBoot != holderBootUUID {
+		// Only the exact same workflow, operation, and invocation holder ID may refresh the lease.
+		// A different operation (e.g. pd rollback vs ship) or different invocation must get ErrRepoLockHeld.
+		if holderWorkflow != workflowID || holderOp != operation || holderBoot != holderBootUUID {
 			return 0, ErrRepoLockHeld
 		}
 		if _, err = tx.Exec(
@@ -1638,4 +1730,179 @@ func (s *Store) ListIncompleteDeploySnapshots(limit int) ([]DeploySnapshot, erro
 		out = append(out, d)
 	}
 	return out, nil
+}
+
+// RecoverStuckShippingPRWorkflows converges PR workflows left in MERGING/RELEASING/DEPLOYING
+// after a daemon crash or shutdown:
+//   - MERGING with NO pushed/published/verified release record is safely requeued to APPROVED_QUEUED;
+//   - RELEASING/DEPLOYING (or MERGING after remote push) is parked in BLOCKED with an explicit
+//     reason so it never silently stalls forever and BootRecover can alert the operator.
+func (s *Store) RecoverStuckShippingPRWorkflows(bootUUID string, nowMs int64) (requeued []PRWorkflow, blocked []PRWorkflow, err error) {
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+	tx, err := s.writer.BeginTx(context.Background(), nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.Query(
+		prWorkflowSelectCols+` WHERE state IN (?, ?, ?) ORDER BY created_at_ms ASC`,
+		PRStateMerging, PRStateReleasing, PRStateDeploying,
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	var candidates []PRWorkflow
+	for rows.Next() {
+		wf, sErr := scanPRWorkflow(rows)
+		if sErr != nil {
+			_ = rows.Close()
+			return nil, nil, sErr
+		}
+		candidates = append(candidates, wf)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, nil, err
+	}
+
+	for _, wf := range candidates {
+		ownerBoot := extractBootUUIDFromOwner(wf.LeaseOwner)
+		if ownerBoot != "" && ownerBoot == bootUUID && wf.LeaseExpiresAtMs > nowMs {
+			continue
+		}
+		var pushedCount int
+		_ = tx.QueryRow(
+			`SELECT COUNT(1) FROM release_records WHERE workflow_id = ? AND state IN (?, ?, ?)`,
+			wf.WorkflowID, PRReleaseStatePushed, PRReleaseStatePublished, PRReleaseStateVerified,
+		).Scan(&pushedCount)
+
+		if wf.State == PRStateMerging && pushedCount == 0 {
+			if _, err := tx.Exec(
+				`UPDATE pr_workflows
+				 SET state = ?, fencing_token = fencing_token + 1, rev = rev + 1,
+				     lease_owner = '', lease_expires_at_ms = 0, last_heartbeat_at_ms = 0, updated_at_ms = ?
+				 WHERE workflow_id = ?`,
+				PRStateApprovedQueued, nowMs, wf.WorkflowID,
+			); err != nil {
+				return nil, nil, err
+			}
+			if updated, gErr := getPRWorkflowByIDTx(tx, wf.WorkflowID); gErr == nil {
+				requeued = append(requeued, updated)
+			}
+			continue
+		}
+		reason := fmt.Sprintf("interrupted during %s across daemon restart; inspect release/deploy ledger before retrying", wf.State)
+		if _, err := tx.Exec(
+			`UPDATE pr_workflows
+			 SET state = ?, failure_reason = ?, fencing_token = fencing_token + 1, rev = rev + 1,
+			     lease_owner = '', lease_expires_at_ms = 0, last_heartbeat_at_ms = 0, updated_at_ms = ?
+			 WHERE workflow_id = ?`,
+			PRStateBlocked, reason, nowMs, wf.WorkflowID,
+		); err != nil {
+			return nil, nil, err
+		}
+		if updated, gErr := getPRWorkflowByIDTx(tx, wf.WorkflowID); gErr == nil {
+			blocked = append(blocked, updated)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, err
+	}
+	return requeued, blocked, nil
+}
+
+// GetDeploySnapshot fetches one deploy snapshot ledger row by snapshot_id.
+func (s *Store) GetDeploySnapshot(snapshotID string) (DeploySnapshot, error) {
+	return scanDeploySnapshot(s.reader.QueryRow(deploySnapshotSelectCols+` WHERE snapshot_id = ?`, snapshotID))
+}
+
+// GetLatestDeploySnapshotByWorkflow fetches the most recent deploy snapshot for a workflow,
+// optionally restricted to a specific state (empty matches any state).
+func (s *Store) GetLatestDeploySnapshotByWorkflow(workflowID, state string) (DeploySnapshot, error) {
+	if strings.TrimSpace(state) != "" {
+		return scanDeploySnapshot(s.reader.QueryRow(
+			deploySnapshotSelectCols+` WHERE workflow_id = ? AND state = ? ORDER BY started_at_ms DESC, rowid DESC LIMIT 1`,
+			workflowID, state,
+		))
+	}
+	return scanDeploySnapshot(s.reader.QueryRow(
+		deploySnapshotSelectCols+` WHERE workflow_id = ? ORDER BY started_at_ms DESC, rowid DESC LIMIT 1`,
+		workflowID,
+	))
+}
+
+// GetLatestRestorableDeploySnapshotByWorkflow fetches the most recent deploy snapshot for a
+// workflow that has mutated the host and can still be rolled back (prefers SUCCEEDED, then
+// post-swap incomplete/failed-rollback states: SWAPPED/PROBING/SOAKING/ROLLING_BACK/ROLLBACK_FAILED_MANUAL).
+func (s *Store) GetLatestRestorableDeploySnapshotByWorkflow(workflowID string) (DeploySnapshot, error) {
+	return scanDeploySnapshot(s.reader.QueryRow(
+		deploySnapshotSelectCols+` WHERE workflow_id = ?
+		   AND state IN (?, ?, ?, ?, ?, ?)
+		 ORDER BY started_at_ms DESC, rowid DESC LIMIT 1`,
+		workflowID,
+		PRDeployStateSucceeded,
+		PRDeployStateSwapped,
+		PRDeployStateProbing,
+		PRDeployStateSoaking,
+		PRDeployStateRollingBack,
+		PRDeployStateRollbackFailedManual,
+	))
+}
+
+// GetLatestActiveOrSucceededDeploySnapshotByRepo returns the latest deploy snapshot for repoID
+// that currently represents the active or post-swap generation on disk (excludes pre-swap
+// STAGING_OK/SNAPSHOTTED and already-reverted ROLLED_BACK snapshots). Used to block stale-generation
+// `pd` rollbacks from clobbering a newer deployment.
+func (s *Store) GetLatestActiveOrSucceededDeploySnapshotByRepo(repoID string) (DeploySnapshot, error) {
+	return scanDeploySnapshot(s.reader.QueryRow(
+		deploySnapshotSelectCols+` WHERE repo_id = ?
+		   AND state IN (?, ?, ?, ?, ?, ?)
+		 ORDER BY started_at_ms DESC, rowid DESC LIMIT 1`,
+		repoID,
+		PRDeployStateSucceeded,
+		PRDeployStateSwapped,
+		PRDeployStateProbing,
+		PRDeployStateSoaking,
+		PRDeployStateRollingBack,
+		PRDeployStateRollbackFailedManual,
+	))
+}
+
+// ListPrunableDeploySnapshots returns terminal (SUCCEEDED/ROLLED_BACK) deploy snapshots beyond
+// the newest keepPerRepo retained per repo. Incomplete snapshots and the newest SUCCEEDED snapshot
+// of each repo are NEVER returned for pruning.
+func (s *Store) ListPrunableDeploySnapshots(keepPerRepo int) ([]DeploySnapshot, error) {
+	if keepPerRepo < 1 {
+		keepPerRepo = 5
+	}
+	rows, err := s.reader.Query(
+		deploySnapshotSelectCols+` WHERE state IN (?, ?) ORDER BY repo_id ASC, started_at_ms DESC, rowid DESC`,
+		PRDeployStateSucceeded, PRDeployStateRolledBack,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	counts := make(map[string]int)
+	keptSucceeded := make(map[string]bool)
+	var prunable []DeploySnapshot
+	for rows.Next() {
+		snap, sErr := scanDeploySnapshot(rows)
+		if sErr != nil {
+			return nil, sErr
+		}
+		if snap.State == PRDeployStateSucceeded && !keptSucceeded[snap.RepoID] {
+			keptSucceeded[snap.RepoID] = true
+			counts[snap.RepoID]++
+			continue
+		}
+		if counts[snap.RepoID] < keepPerRepo {
+			counts[snap.RepoID]++
+			continue
+		}
+		prunable = append(prunable, snap)
+	}
+	return prunable, rows.Err()
 }

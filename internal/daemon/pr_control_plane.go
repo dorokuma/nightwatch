@@ -60,8 +60,30 @@ func (s *Supervisor) OnPRClosedUpstream(_ context.Context, repoID string, prNumb
 	if err != nil {
 		return
 	}
-	_, _ = s.store.ApplyPRDecisionCAS(wf.WorkflowID, wf.Rev, wf.PRHeadSHA,
-		store.PRStateClosedUpstream, "", "", "", nowMs)
+	// Only pre-ship open workflows may transition to CLOSED_UPSTREAM. Once a PR has entered
+	// MERGING/RELEASING/DEPLOYING/DEPLOYED or post-ship BLOCKED, an upstream GitHub close
+	// MUST NEVER overwrite it into terminal CLOSED_UPSTREAM, invalidate in-flight ship fencing,
+	// or strip the operator's `pd` emergency rollback entry.
+	canCloseUpstream := func(cur store.PRWorkflow) error {
+		switch cur.State {
+		case store.PRStateDiscovered,
+			store.PRStatePreparingWorktree,
+			store.PRStatePreGateCheck,
+			store.PRStateAuditing,
+			store.PRStateAwaitingTGAnswer,
+			store.PRStateAwaitingTGDecision,
+			store.PRStateRefining,
+			store.PRStateApprovedQueued,
+			store.PRStateBlockedProtected:
+			return nil
+		default:
+			return fmt.Errorf("ignoring upstream PR close for state %s", cur.State)
+		}
+	}
+	if _, err := s.store.ApplyPRDecisionCASWithGuard(wf.WorkflowID, wf.Rev, wf.PRHeadSHA,
+		store.PRStateClosedUpstream, "", "", "", nowMs, canCloseUpstream); err != nil {
+		return
+	}
 	s.schedulePRTopicClose(wf.WorkflowID, nowMs)
 	if tc := s.telegramChannel(); tc != nil && wf.TGThreadID > 0 && s.cfg.Delivery.Telegram.ForumTopicsEnabled {
 		_ = tc.CloseForumTopic(context.Background(), tc.ChatID, wf.TGThreadID)
@@ -129,6 +151,9 @@ func (s *Supervisor) currentPRCardInput(wf store.PRWorkflow) delivery.PRCardInpu
 	}
 	card.RepoName = repoName
 	applyPRGateEvidence(&card, wf)
+	if wf.State == store.PRStateBlocked {
+		card.CanEmergencyRollback = s.hasLatestRestorableDeploySnapshot(wf)
+	}
 	return card
 }
 
@@ -433,11 +458,16 @@ func (s *Supervisor) PRDecisionFromTelegram(ctx context.Context, action, wfSuffi
 		return fmt.Sprintf("🛑 Aborted active PR audit for PR #%d (rev %d) by %s", updated.PRNumber, updated.Rev, actor), nil
 
 	case "pd":
-		if wf.State != store.PRStateDeployed && wf.State != store.PRStateCompleted {
-			return "", fmt.Errorf("emergency rollback is only valid for DEPLOYED/COMPLETED workflows (current: %s)", wf.State)
+		switch wf.State {
+		case store.PRStateDeployed, store.PRStateBlocked:
+		default:
+			return "", fmt.Errorf("emergency rollback is only valid for DEPLOYED or post-swap BLOCKED workflows (current: %s)", wf.State)
+		}
+		if rev != wf.Rev {
+			return "", store.ErrRevMismatch
 		}
 		_, _ = s.store.SupersedePromptsForTarget("pr_workflow", wf.WorkflowID, nowMs)
-		return fmt.Sprintf("⏪ Emergency rollback requested for PR #%d (automated rollback runs in Phase 3)", wf.PRNumber), nil
+		return s.EmergencyRollbackPR(ctx, wf, actor)
 
 	case "pr":
 		if wf.State != store.PRStateAwaitingTGDecision {

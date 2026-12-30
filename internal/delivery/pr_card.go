@@ -9,27 +9,28 @@ import (
 // PRCardInput is the sole payload rendered into a Phase 2 PR decision card.
 // All PR-derived text fields are treated as untrusted and HTML-escaped unconditionally.
 type PRCardInput struct {
-	WorkflowID        string
-	Rev               int
-	RepoName          string
-	PRNumber          int
-	PRTitle           string
-	PRAuthor          string
-	IsExternal        bool
-	HeadSHA           string
-	GateTier          string
-	State             string
-	ProposedSemver    string
-	GoEvidenceSummary string
-	ReviewerVerdict   string
-	OracleVerdict     string
-	MustFix           []string
-	NonBugfix         []string
-	ShouldFix         []string
-	ConsiderInbox     []string
-	ProtectedPathsHit []string
-	ParseError        bool
-	CostUSDMicros     int64
+	WorkflowID           string
+	Rev                  int
+	RepoName             string
+	PRNumber             int
+	PRTitle              string
+	PRAuthor             string
+	IsExternal           bool
+	HeadSHA              string
+	GateTier             string
+	State                string
+	ProposedSemver       string
+	GoEvidenceSummary    string
+	ReviewerVerdict      string
+	OracleVerdict        string
+	MustFix              []string
+	NonBugfix            []string
+	ShouldFix            []string
+	ConsiderInbox        []string
+	ProtectedPathsHit    []string
+	ParseError           bool
+	CanEmergencyRollback bool
+	CostUSDMicros        int64
 }
 
 const prCardRuneLimit = 3700
@@ -182,6 +183,11 @@ func buildPRDecisionKeyboard(in PRCardInput) map[string]any {
 		return map[string]any{"inline_keyboard": [][]TelegramInlineButton{{cb("px", "❌ Reject / Ignore")}}}
 	case "DEPLOYED":
 		return map[string]any{"inline_keyboard": [][]TelegramInlineButton{{cb("pd", "⏪ Emergency Rollback (pd)")}}}
+	case "BLOCKED":
+		if in.CanEmergencyRollback {
+			return map[string]any{"inline_keyboard": [][]TelegramInlineButton{{cb("pd", "⏪ Emergency Rollback (pd)")}}}
+		}
+		return nil
 	case "PREPARING_WORKTREE", "PRE_GATE_CHECK", "AUDITING", "REFINING":
 		return map[string]any{"inline_keyboard": [][]TelegramInlineButton{{cb("pk", "🛑 Abort Audit")}}}
 	default:

@@ -608,9 +608,13 @@ func TestPRControlPlane_AbortAndEmergencyRollbackGating(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := sup.PRDecisionFromTelegram(ctx, "pd", deployed.WorkflowID, deployed.Rev, "telegram:7")
-	if err != nil || !strings.Contains(res, "rollback") {
-		t.Fatalf("pd in DEPLOYED must record rollback intent / Phase 3 hint, got %q err=%v", res, err)
+	if _, err := sup.PRDecisionFromTelegram(ctx, "pd", deployed.WorkflowID, deployed.Rev+1, "telegram:7"); !errors.Is(err, store.ErrRevMismatch) {
+		t.Fatalf("pd with stale rev must return ErrRevMismatch, got %v", err)
+	}
+	// Phase 3 real rollback fails closed when no configured repo/snapshot exists (full happy-path
+	// emergency rollback is verified in TestPRShipWorker_EndToEndShipEmergencyRollbackLockAndBootAlert).
+	if _, err := sup.PRDecisionFromTelegram(ctx, "pd", deployed.WorkflowID, deployed.Rev, "telegram:7"); err == nil {
+		t.Fatal("pd without a persisted deploy snapshot / repo must fail closed")
 	}
 	if n := pendingPromptCount(t, cfg.DBPath(), deployed.WorkflowID); n != 0 {
 		t.Fatalf("pd must not create a refine prompt, got %d", n)

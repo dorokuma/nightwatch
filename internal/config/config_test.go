@@ -296,6 +296,25 @@ state_dir = "`+stateDir+`"
 		t.Fatalf("expected systemd soak_sec>=10 rejection, got %v", err)
 	}
 
+	// deploy.enabled=true with release.enabled=false -> fail closed (prevents silent no-op deploy)
+	_, err = config.Parse(`
+[[repos]]
+name = "svc"
+path = "`+repoA+`"
+
+[repos.deploy]
+enabled = true
+
+[repos.healthcheck]
+http_url = "http://127.0.0.1:9000/health"
+
+[daemon]
+state_dir = "`+stateDir+`"
+`, repoA)
+	if err == nil || !strings.Contains(err.Error(), "release.enabled=true") {
+		t.Fatalf("expected deploy.enabled without release.enabled fail-closed rejection, got %v", err)
+	}
+
 	// Valid deploy config with probe + soak >= 10 accepted (distinct read/write PATs)
 	t.Setenv("NW_TEST_READ_TOKEN", "distinct-read-token")
 	t.Setenv("NW_TEST_WRITE_TOKEN", "distinct-write-token")
