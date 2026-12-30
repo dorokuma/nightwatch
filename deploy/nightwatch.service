@@ -1,0 +1,24 @@
+[Unit]
+Description=Nightwatch autonomous PR audit, release, deploy, and defect-repair daemon
+After=network-online.target
+Wants=network-online.target
+OnFailure=nightwatch-alert@%n.service
+
+[Service]
+Type=simple
+# Recommended least-privilege service user: runs PR sandboxes via unprivileged bwrap --unshare-user
+# under this service UID (does NOT use root-only setpriv 62000-64999 ephemeral UIDs).
+# Note: in v0.2.0, PR audit role staging currently checks default /root tool paths when running
+# pig/nw-relay; either keep User=nightwatch for defect repair / custom RoleRunner with readable
+# GOMODCACHE outside /root, or switch to User=root if running built-in ephemeral-UID setpriv PR
+# audit (in which case post-approval release/deploy scripts also run as root).
+User=nightwatch
+WorkingDirectory=/var/lib/nightwatch
+EnvironmentFile=-/etc/nightwatch/nightwatch.env
+ExecStart=/usr/local/bin/nightwatch daemon --config /etc/nightwatch/nightwatch.toml
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

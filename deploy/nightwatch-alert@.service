@@ -1,0 +1,6 @@
+[Unit]
+Description=Nightwatch daemon failure alert for %i
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'if [ -x /usr/local/sbin/fleet-notify ]; then /usr/local/sbin/fleet-notify "nightwatch unit %i failed on $(hostname)"; else logger -t nightwatch-alert "unit %i failed"; fi'
