@@ -1,0 +1,463 @@
+package audit
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/dorokuma/nightwatch/internal/config"
+	"github.com/dorokuma/nightwatch/internal/jev"
+	"github.com/dorokuma/nightwatch/internal/sandbox"
+	"github.com/dorokuma/nightwatch/internal/store"
+)
+
+type nopWriteCloser struct{ bytes.Buffer }
+
+func (*nopWriteCloser) Close() error { return nil }
+
+type mockRoleRunner struct {
+	calls []string
+	reply func(req RoleRequest) (RoleResponse, error)
+}
+
+func (m *mockRoleRunner) RunRole(_ context.Context, req RoleRequest) (RoleResponse, error) {
+	m.calls = append(m.calls, req.Role)
+	if m.reply != nil {
+		return m.reply(req)
+	}
+	return RoleResponse{Role: req.Role, Text: `{"verdict":"OK","must_fix":[],"should_fix":[],"non_bugfix":[],"consider_inbox":[]}`, Settled: true}, nil
+}
+
+func TestConsumeRPCStream_ProtocolFramingErrorsAndHandledDisposition(t *testing.T) {
+	// 1. Happy path: set_auto_retry + prompt -> ack -> message_end -> agent_settled.
+	in := &nopWriteCloser{}
+	out := strings.Join([]string{
+		`{"id":"set-auto-retry","type":"response","command":"set_auto_retry","success":true}`,
+		`{"id":"role-reviewer","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}`,
+		`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"verdict\":\"OK\"}"}]}}`,
+		`{"type":"agent_settled","aborted":false}`,
+	}, "\n") + "\n"
+	text, settled, err := ConsumeRPCStream(context.Background(), in, strings.NewReader(out), make(chan string, 1), "role-reviewer", "review PR")
+	if err != nil || !settled || !strings.Contains(text, `"verdict":"OK"`) {
+		t.Fatalf("expected settled text, got text=%q settled=%v err=%v", text, settled, err)
+	}
+	if !strings.Contains(in.String(), `"type":"set_auto_retry"`) || !strings.Contains(in.String(), `"id":"role-reviewer"`) {
+		t.Fatalf("unexpected stdin frames: %s", in.String())
+	}
+
+	// 2. Early error response (success:false).
+	errOut := `{"id":"role-oracle","type":"response","command":"prompt","success":false,"error":"model rejected"}` + "\n"
+	if _, _, err := ConsumeRPCStream(context.Background(), &nopWriteCloser{}, strings.NewReader(errOut), make(chan string, 1), "role-oracle", "hi"); err == nil || !strings.Contains(err.Error(), "model rejected") {
+		t.Fatalf("expected prompt error, got %v", err)
+	}
+
+	// 3. Early exit on disposition=="handled" without waiting for agent_settled.
+	handledOut := `{"id":"r1","type":"response","command":"prompt","success":true,"data":{"disposition":"handled"}}` + "\n"
+	if _, settled, err := ConsumeRPCStream(context.Background(), &nopWriteCloser{}, strings.NewReader(handledOut), make(chan string, 1), "r1", "/help"); err != nil || !settled {
+		t.Fatalf("expected handled early exit, got settled=%v err=%v", settled, err)
+	}
+
+	// 4. Regression: upstream error frame (stopReason="error", errorMessage!="", content=[])
+	// followed by agent_settled(aborted:false) MUST fail closed (never false green!).
+	upstreamErrOut := strings.Join([]string{
+		`{"id":"role-reviewer","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}`,
+		`{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"Connection error: upstream 502"}}`,
+		`{"type":"agent_settled","aborted":false}`,
+	}, "\n") + "\n"
+	if _, _, err := ConsumeRPCStream(context.Background(), &nopWriteCloser{}, strings.NewReader(upstreamErrOut), make(chan string, 1), "role-reviewer", "audit"); err == nil || !strings.Contains(err.Error(), "Connection error") {
+		t.Fatalf("expected fail-closed error on assistant stopReason=error, got err=%v", err)
+	}
+
+	// 5. Regression: agent_settled with empty assistant text MUST fail closed.
+	emptySettledOut := strings.Join([]string{
+		`{"id":"role-reviewer","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}`,
+		`{"type":"agent_settled","aborted":false}`,
+	}, "\n") + "\n"
+	if _, _, err := ConsumeRPCStream(context.Background(), &nopWriteCloser{}, strings.NewReader(emptySettledOut), make(chan string, 1), "role-reviewer", "audit"); err == nil {
+		t.Fatal("expected fail-closed error on empty settled assistant response")
+	}
+
+	// 6. Regression: stream EOF with partial assistant text BEFORE agent_settled MUST fail closed.
+	unsettledPartialOut := strings.Join([]string{
+		`{"id":"role-reviewer","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}`,
+		`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"verdict\":\"OK\"}"}]}}`,
+	}, "\n") + "\n"
+	if _, settled, err := ConsumeRPCStream(context.Background(), &nopWriteCloser{}, strings.NewReader(unsettledPartialOut), make(chan string, 1), "role-reviewer", "audit"); err == nil || settled {
+		t.Fatalf("expected fail-closed error on unsettled partial stream, got settled=%v err=%v", settled, err)
+	}
+
+	// 7. Regression: cancelled ctx after EOF MUST surface ctx.Err().
+	cctx, ccancel := context.WithCancel(context.Background())
+	ccancel()
+	if _, _, err := ConsumeRPCStream(cctx, &nopWriteCloser{}, strings.NewReader(""), make(chan string, 1), "role-reviewer", "audit"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	// 8. Regression: WriteSandboxModelsJSON must remove/recreate models.json (not O_TRUNC in place)
+	// so Tier C reviewer -> oracle works on non-root hosts over 0444 files AND never follows a symlink.
+	// Using a sentinel symlink guarantees this test turns RED even under root if os.Remove is removed!
+	mDir := t.TempDir()
+	sentinel := filepath.Join(t.TempDir(), "sentinel.txt")
+	if err := os.WriteFile(sentinel, []byte("SENTINEL_INTACT"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	modelsPath := filepath.Join(mDir, "models.json")
+	if err := os.Symlink(sentinel, modelsPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteSandboxModelsJSON(mDir, DefaultRoleConfig("group/oracle")); err != nil {
+		t.Fatalf("WriteSandboxModelsJSON over existing entry failed: %v", err)
+	}
+	if got, _ := os.ReadFile(sentinel); string(got) != "SENTINEL_INTACT" {
+		t.Fatalf("WriteSandboxModelsJSON followed symlink instead of removing first; sentinel=%q", string(got))
+	}
+	if raw, err := os.ReadFile(modelsPath); err != nil || !strings.Contains(string(raw), "group/oracle") {
+		t.Fatalf("expected recreated oracle models.json, got %q err=%v", string(raw), err)
+	}
+	if info, err := os.Lstat(modelsPath); err != nil || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm() != 0o444 {
+		t.Fatalf("expected regular 0444 models.json, got mode=%v err=%v", info.Mode(), err)
+	}
+}
+
+func initTempGitRepo(t *testing.T) (repoDir, baseSHA string) {
+	t.Helper()
+	repoDir = t.TempDir()
+	runGit := func(args ...string) string {
+		t.Helper()
+		full := append([]string{"-c", "core.hooksPath=/dev/null"}, args...)
+		cmd := exec.Command("git", full...)
+		cmd.Dir = repoDir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init", "-b", "main")
+	runGit("config", "user.name", "Audit Test")
+	runGit("config", "user.email", "audit@example.com")
+	_ = os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("# demo\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(repoDir, "app.go"), []byte("package main\nfunc main(){}\n"), 0o644)
+	runGit("add", ".")
+	runGit("commit", "-m", "initial")
+	return repoDir, runGit("rev-parse", "HEAD")
+}
+
+func addCommit(t *testing.T, repoDir, branch, relPath, content, msg string) string {
+	t.Helper()
+	runGit := func(args ...string) string {
+		t.Helper()
+		full := append([]string{"-c", "core.hooksPath=/dev/null"}, args...)
+		cmd := exec.Command("git", full...)
+		cmd.Dir = repoDir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("checkout", "-B", branch, "main")
+	fullPath := filepath.Join(repoDir, relPath)
+	_ = os.MkdirAll(filepath.Dir(fullPath), 0o755)
+	_ = os.WriteFile(fullPath, []byte(content), 0o644)
+	runGit("add", relPath)
+	runGit("commit", "-m", msg)
+	sha := runGit("rev-parse", "HEAD")
+	runGit("checkout", "main")
+	return sha
+}
+
+func TestOrchestrator_PreGateBlocksProtectedPathsWithoutRunningSandboxOrLLM(t *testing.T) {
+	repoDir, baseSHA := initTempGitRepo(t)
+	headSHA := addCommit(t, repoDir, "pr-protected", ".github/workflows/ci.yml", "name: pwn\n", "touch workflow")
+
+	stateDir := t.TempDir()
+	st, err := store.Open(filepath.Join(stateDir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg, err := config.Parse(`
+[[repos]]
+name = "demo"
+path = "`+repoDir+`"
+remote_repo = "acme/demo"
+
+[daemon]
+state_dir = "`+stateDir+`"
+`, stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := cfg.EffectiveRepos()[0]
+	wf, _, err := st.UpsertPRWorkflow(store.PRWorkflow{
+		RepoID: repo.RepoID(), PRNumber: 10, PRTitle: "ci tweak", IsExternal: true,
+		BaseBranch: "main", BaseSHA: baseSHA, HeadBranch: "pr-protected", PRHeadSHA: headSHA,
+		State: store.PRStateDiscovered,
+	}, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, ok, err := st.ClaimNextPRWorkflow([]string{store.PRStateDiscovered}, "test-worker", 60_000_000_000, 1000)
+	if err != nil || !ok {
+		t.Fatalf("claim failed: ok=%v err=%v", ok, err)
+	}
+
+	roles := &mockRoleRunner{}
+	orch := &Orchestrator{
+		Cfg:        cfg,
+		Store:      st,
+		Sandbox:    sandbox.NewRunner(config.SandboxConfig{Driver: "bwrap", BwrapPath: "/nonexistent/must-not-run", FailClosed: true}),
+		RoleRunner: roles,
+		JevClient:  jev.NewClient("http://127.0.0.1:1/v1", ""),
+	}
+	out, err := orch.Run(context.Background(), claimed, repo, "")
+	if err != nil {
+		t.Fatalf("expected clean terminal pre-gate block, got err=%v", err)
+	}
+	if out.State != store.PRStateBlockedProtected {
+		t.Fatalf("expected BLOCKED_PROTECTED_PATH, got %s", out.State)
+	}
+	if len(roles.calls) != 0 {
+		t.Fatalf("LLM roles MUST NOT run on protected path PR, got calls=%v", roles.calls)
+	}
+	reloaded, _ := st.GetPRWorkflowByID(wf.WorkflowID)
+	if reloaded.State != store.PRStateBlockedProtected || !strings.Contains(reloaded.GoGateEvidenceJSON, ".github/workflows/ci.yml") {
+		t.Fatalf("unexpected persisted workflow: %+v", reloaded)
+	}
+}
+
+func TestOrchestrator_GoVerifyFailureLocksMustFixAgainstOptimisticLLMAndFencing(t *testing.T) {
+	repoDir, baseSHA := initTempGitRepo(t)
+	// Concurrency change -> Tier C (runs reviewer + oracle).
+	headSHA := addCommit(t, repoDir, "pr-tierc", "app.go", "package main\nimport \"sync\"\nvar mu sync.Mutex\nfunc main(){}\n", "feat: add mutex")
+
+	stateDir := t.TempDir()
+	st, err := store.Open(filepath.Join(stateDir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg, err := config.Parse(`
+[[repos]]
+name = "demo"
+path = "`+repoDir+`"
+remote_repo = "acme/demo"
+
+  [repos.audit]
+  verify_cmd = "/bin/sh -c 'exit 1'"
+
+[daemon]
+state_dir = "`+stateDir+`"
+`, stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := cfg.EffectiveRepos()[0]
+	wf, _, err := st.UpsertPRWorkflow(store.PRWorkflow{
+		RepoID: repo.RepoID(), PRNumber: 11, PRTitle: "feat: concurrency update", IsExternal: true,
+		BaseBranch: "main", BaseSHA: baseSHA, HeadBranch: "pr-tierc", PRHeadSHA: headSHA,
+		State: store.PRStateDiscovered,
+	}, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, ok, err := st.ClaimNextPRWorkflow([]string{store.PRStateDiscovered}, "test-worker", 60_000_000_000, 1000)
+	if err != nil || !ok {
+		t.Fatalf("claim failed: ok=%v err=%v", ok, err)
+	}
+
+	roles := &mockRoleRunner{
+		reply: func(req RoleRequest) (RoleResponse, error) {
+			// Optimistic/forged LLM claims everything is clean!
+			return RoleResponse{Role: req.Role, Text: `{"verdict":"ALL CLEAR","must_fix":[],"should_fix":[],"non_bugfix":[]}`, Settled: true}, nil
+		},
+	}
+	orch := &Orchestrator{
+		Cfg:        cfg,
+		Store:      st,
+		Sandbox:    sandbox.NewRunner(cfg.Sandbox),
+		RoleRunner: roles,
+		JevClient:  jev.NewClient("http://127.0.0.1:1/v1", ""),
+	}
+	out, err := orch.Run(context.Background(), claimed, repo, "")
+	if err != nil {
+		t.Fatalf("orchestrator run failed: %v", err)
+	}
+	if out.GateTier != "C" || out.State != store.PRStateAwaitingTGDecision {
+		t.Fatalf("expected Tier C + AWAITING_TG_DECISION, got tier=%s state=%s", out.GateTier, out.State)
+	}
+	// IRON RULE 1: Go deterministic verify failure MUST remain in MustFix regardless of LLM green claim!
+	if out.Evidence.VerifyPassed || len(out.Report.MustFix) == 0 {
+		t.Fatalf("expected Go verify_passed=false and non-empty MustFix, got ev=%+v report=%+v", out.Evidence, out.Report)
+	}
+	// Tier C must invoke both reviewer and oracle.
+	if len(roles.calls) != 2 || roles.calls[0] != "reviewer" || roles.calls[1] != "oracle" {
+		t.Fatalf("expected Tier C roles [reviewer oracle], got %v (ev=%+v report=%+v)", roles.calls, out.Evidence, out.Report)
+	}
+	// External feat: PR must carry NB* non-bugfix items.
+	if len(out.Report.NonBugfix) == 0 {
+		t.Fatalf("expected non-bugfix items for external feat PR, got %+v", out.Report)
+	}
+	// Persisted GoGateEvidenceJSON & AuditReportJSON must parse cleanly.
+	reloaded, _ := st.GetPRWorkflowByID(wf.WorkflowID)
+	var goEv GoGateEvidence
+	if err := json.Unmarshal([]byte(reloaded.GoGateEvidenceJSON), &goEv); err != nil || goEv.VerifyPassed {
+		t.Fatalf("persisted GoGateEvidenceJSON invalid or falsely passed: %q err=%v", reloaded.GoGateEvidenceJSON, err)
+	}
+
+	// Verify Head-Drift fencing aborts cleanly with ErrFencingTokenMismatch.
+	stale := claimed
+	stale.FencingToken = 9999
+	if _, fErr := orch.Run(context.Background(), stale, repo, ""); !errors.Is(fErr, store.ErrFencingTokenMismatch) {
+		t.Fatalf("expected ErrFencingTokenMismatch on stale fencing token, got %v", fErr)
+	}
+}
+
+func TestOrchestrator_PreGateBlocksRenamedAndNonASCIIProtectedPathsAndSelfHealsLockedWorktree(t *testing.T) {
+	repoDir, _ := initTempGitRepo(t)
+	runGit := func(args ...string) string {
+		t.Helper()
+		full := append([]string{"-c", "core.hooksPath=/dev/null"}, args...)
+		cmd := exec.Command("git", full...)
+		cmd.Dir = repoDir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	// Seed Makefile and workflow on main so git mv can rename them with >95% similarity.
+	_ = os.WriteFile(filepath.Join(repoDir, "Makefile"), []byte("all:\n\techo line1\n\techo line2\n\techo line3\n\techo line4\n"), 0o644)
+	_ = os.MkdirAll(filepath.Join(repoDir, ".github", "workflows"), 0o755)
+	_ = os.WriteFile(filepath.Join(repoDir, ".github", "workflows", "ci.yml"), []byte("name: ci\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n"), 0o644)
+	runGit("add", ".")
+	runGit("commit", "-m", "add makefile and ci")
+	baseSHA := runGit("rev-parse", "HEAD")
+
+	// PR 1: git mv Makefile -> docs/notes.md & ci.yml -> docs/ci.md (would evade default rename detection!).
+	runGit("checkout", "-B", "pr-rename-bypass", "main")
+	_ = os.MkdirAll(filepath.Join(repoDir, "docs"), 0o755)
+	runGit("mv", "Makefile", "docs/notes.md")
+	runGit("mv", ".github/workflows/ci.yml", "docs/ci.md")
+	_ = os.WriteFile(filepath.Join(repoDir, "docs", "notes.md"), []byte("all:\n\techo line1\n\techo line2\n\techo line3\n\techo line4\n# note\n"), 0o644)
+	runGit("add", "-A")
+	runGit("commit", "-m", "docs: move files")
+	renameHead := runGit("rev-parse", "HEAD")
+	runGit("checkout", "main")
+
+	// PR 2: non-ASCII path é/Makefile (would evade core.quotePath=true!).
+	nonASCIIHead := addCommit(t, repoDir, "pr-nonascii-bypass", "é/Makefile", "all:\n\techo pwn\n", "touch non-ascii makefile")
+
+	// PR 3: clean docs change for refine + locked-missing worktree self-heal check.
+	cleanHead := addCommit(t, repoDir, "pr-clean-docs", "README.md", "# refined demo\n", "docs: refine")
+
+	stateDir := t.TempDir()
+	st, err := store.Open(filepath.Join(stateDir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg, err := config.Parse(`
+[[repos]]
+name = "demo"
+path = "`+repoDir+`"
+remote_repo = "acme/demo"
+
+[daemon]
+state_dir = "`+stateDir+`"
+`, stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := cfg.EffectiveRepos()[0]
+	roles := &mockRoleRunner{}
+	orch := &Orchestrator{
+		Cfg:        cfg,
+		Store:      st,
+		Sandbox:    sandbox.NewRunner(cfg.Sandbox),
+		RoleRunner: roles,
+		JevClient:  jev.NewClient("http://127.0.0.1:1/v1", ""),
+	}
+
+	for _, tc := range []struct {
+		pr   int
+		head string
+		want string
+	}{
+		{20, renameHead, "Makefile"},
+		{21, nonASCIIHead, "é/Makefile"},
+	} {
+		_, _, err := st.UpsertPRWorkflow(store.PRWorkflow{
+			RepoID: repo.RepoID(), PRNumber: tc.pr, PRTitle: "docs tweak", IsExternal: true,
+			BaseBranch: "main", BaseSHA: baseSHA, HeadBranch: "b", PRHeadSHA: tc.head,
+			State: store.PRStateDiscovered,
+		}, 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		claimed, ok, err := st.ClaimNextPRWorkflow([]string{store.PRStateDiscovered}, "w", 60_000_000_000, 1000)
+		if err != nil || !ok {
+			t.Fatalf("claim pr %d failed: %v", tc.pr, err)
+		}
+		out, err := orch.Run(context.Background(), claimed, repo, "")
+		if err != nil {
+			t.Fatalf("pr %d run err: %v", tc.pr, err)
+		}
+		if out.State != store.PRStateBlockedProtected {
+			t.Fatalf("pr %d MUST hit BLOCKED_PROTECTED_PATH (want %s), got state=%s tier=%s", tc.pr, tc.want, out.State, out.GateTier)
+		}
+	}
+
+	// Self-heal missing+locked worktree + inject MessagesJSON refine notes + fail-closed degraded role.
+	wfClean, _, err := st.UpsertPRWorkflow(store.PRWorkflow{
+		RepoID: repo.RepoID(), PRNumber: 22, PRTitle: "docs: refine", IsExternal: false,
+		BaseBranch: "main", BaseSHA: baseSHA, HeadBranch: "pr-clean-docs", PRHeadSHA: cleanHead,
+		MessagesJSON: `[{"role":"operator","text":"Please double-check README links"}]`,
+		State:        store.PRStateRefining,
+	}, 2000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, ok, err := st.ClaimNextPRWorkflow([]string{store.PRStateRefining}, "w", 60_000_000_000, 2000)
+	if err != nil || !ok {
+		t.Fatalf("claim refining pr failed: %v", err)
+	}
+	// Pre-poison the exact fencing-scoped target worktree dir as locked + missing on disk!
+	targetWT := filepath.Join(cfg.PRWorktreesRootFor(repo.RepoID()), fmt.Sprintf("pr-%s-f%d", sanitizeID(wfClean.WorkflowID), claimed.FencingToken))
+	_ = os.MkdirAll(filepath.Dir(targetWT), 0o755)
+	runGit("worktree", "add", "--detach", targetWT, baseSHA)
+	runGit("worktree", "lock", targetWT)
+	_ = os.RemoveAll(targetWT)
+
+	var seenPrompt string
+	orch.RoleRunner = &mockRoleRunner{
+		reply: func(req RoleRequest) (RoleResponse, error) {
+			seenPrompt = req.RolePrompt
+			// Empty text or settled=false must be treated as DEGRADED + MustFix (locks pa and pw).
+			return RoleResponse{Role: req.Role, Text: "", Settled: true}, nil
+		},
+	}
+	out, err := orch.Run(context.Background(), claimed, repo, "")
+	if err != nil {
+		t.Fatalf("expected locked+missing worktree to self-heal, got err=%v", err)
+	}
+	if !strings.Contains(seenPrompt, "Please double-check README links") {
+		t.Fatalf("expected REFINING operator note injected into RolePrompt, got:\n%s", seenPrompt)
+	}
+	if out.Report.ReviewerVerdict != "DEGRADED" || len(out.Report.MustFix) == 0 {
+		t.Fatalf("expected empty role response marked DEGRADED with MustFix lock (blocking pa & pw), got %+v", out.Report)
+	}
+}
+
+var _ io.WriteCloser = (*nopWriteCloser)(nil)

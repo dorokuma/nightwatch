@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -85,6 +88,8 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		return cmdTakeover(subArgs, stdout, stderr)
 	case "circuit-reset":
 		return cmdCircuitReset(subArgs, stdout, stderr)
+	case "_internal-uds-relay":
+		return cmdInternalUDSRelay(subArgs, stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown subcommand %q\n\n", sub)
 		printUsage(stderr)
@@ -118,6 +123,91 @@ Commands:
   cancel <run-id> Hard-stop an active Run (-PGID) and clean up its isolated worktree
   takeover <id>   Print or prepare the isolated git worktree path for terminal takeover
   circuit-reset   Reset OPEN per-fingerprint failure circuit breakers`)
+}
+
+// cmdInternalUDSRelay is a hidden internal subcommand executed ONLY inside the --unshare-all
+// bwrap sandbox. It bridges the sandbox-private 127.0.0.1:<port> listener to the bind-mounted
+// host UDS (/run/nw-llm.sock) with pure Go HTTP forwarding -- zero socat, zero external network,
+// zero host credentials inside the sandbox.
+func cmdInternalUDSRelay(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("_internal-uds-relay", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	uds := fs.String("uds", "", "bind-mounted host UDS socket path")
+	listen := fs.String("listen", "", "sandbox-private 127.0.0.1:<port> listen address")
+	readyFile := fs.String("ready-file", "", "optional file written once the listener is ready")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if strings.TrimSpace(*uds) == "" || strings.TrimSpace(*listen) == "" {
+		fmt.Fprintln(stderr, "_internal-uds-relay requires --uds and --listen")
+		return 2
+	}
+	if !strings.HasPrefix(*listen, "127.0.0.1:") {
+		fmt.Fprintln(stderr, "_internal-uds-relay --listen must be on 127.0.0.1 only")
+		return 2
+	}
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", *uds)
+			},
+			MaxIdleConns:    8,
+			IdleConnTimeout: 30 * time.Second,
+		},
+		Timeout: 120 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(io.LimitReader(r.Body, 4*1024*1024+1))
+		if err != nil || int64(len(body)) > 4*1024*1024 {
+			http.Error(w, "relay body too large or unreadable", http.StatusRequestEntityTooLarge)
+			return
+		}
+		upURL := "http://host-uds" + r.URL.RequestURI()
+		upReq, err := http.NewRequestWithContext(r.Context(), r.Method, upURL, bytes.NewReader(body))
+		if err != nil {
+			http.Error(w, "invalid relay request", http.StatusBadRequest)
+			return
+		}
+		upReq.Header.Set("Content-Type", r.Header.Get("Content-Type"))
+		upReq.Header.Set("Accept", r.Header.Get("Accept"))
+		// Never forward client Authorization into the relay; the host UDS proxy injects it.
+		resp, err := client.Do(upReq)
+		if err != nil {
+			http.Error(w, "host UDS unavailable", http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		for k, vals := range resp.Header {
+			for _, v := range vals {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, io.LimitReader(resp.Body, 16*1024*1024))
+	})
+	ln, err := net.Listen("tcp", *listen)
+	if err != nil {
+		fmt.Fprintf(stderr, "_internal-uds-relay listen %s: %v\n", *listen, err)
+		return 1
+	}
+	defer ln.Close()
+	if strings.TrimSpace(*readyFile) != "" {
+		if err := os.WriteFile(*readyFile, []byte("ready\n"), 0o666); err != nil {
+			fmt.Fprintf(stderr, "_internal-uds-relay ready-file: %v\n", err)
+			return 1
+		}
+	}
+	srv := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second}
+	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		fmt.Fprintf(stderr, "_internal-uds-relay serve: %v\n", err)
+		return 1
+	}
+	_, _ = fmt.Fprintln(stdout, "uds-relay stopped")
+	return 0
 }
 
 func loadConfig(configFlag string) (config.Config, error) {
