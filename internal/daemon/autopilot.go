@@ -510,7 +510,9 @@ func (s *Supervisor) RunMaintenance(ctx context.Context) error {
 			_, _ = s.worktree.ReconcileOrphans(ctx, repo.Path, s.cfg.WorktreesRootFor(repoID), activeIDs)
 		}
 		_ = s.ReconcilePRWorktreeOrphans(ctx, repo)
+		_ = s.ReconcileReleaseWorktreeOrphans(ctx, repo)
 	}
+	_ = s.PruneOldDeploySnapshots(5)
 	return s.store.RunMaintenance(nowMs)
 }
 

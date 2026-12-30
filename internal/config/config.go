@@ -1072,6 +1072,9 @@ func (c *Config) validateRepoAdmissions() error {
 					return fmt.Errorf("repo %q: deploy.systemd_unit requires soak_sec >= 10 (got %d)", r.RepoID(), soak)
 				}
 			}
+			if !r.Release.Enabled {
+				return fmt.Errorf("repo %q: deploy.enabled=true requires release.enabled=true (fail-closed; disable deploy or enable release)", r.RepoID())
+			}
 		}
 	}
 	if c.Credentials.EnforceTokenSeparation && anyReleaseOrDeploy {

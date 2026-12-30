@@ -144,6 +144,47 @@ func (s *Supervisor) BootRecover(ctx context.Context) error {
 		}
 		_, _ = s.worktree.ReconcileOrphans(ctx, repo.Path, s.cfg.WorktreesRootFor(repoID), activeIDs)
 		_ = s.ReconcilePRWorktreeOrphans(ctx, repo)
+		_ = s.ReconcileReleaseWorktreeOrphans(ctx, repo)
+	}
+	if _, blockedShip, err := s.store.RecoverStuckShippingPRWorkflows(s.bootUUID, time.Now().UnixMilli()); err == nil && len(blockedShip) > 0 {
+		const maxLines = 10
+		var lines []string
+		for i, wf := range blockedShip {
+			if i >= maxLines {
+				lines = append(lines, fmt.Sprintf("… and %d more interrupted shipping workflows", len(blockedShip)-maxLines))
+				break
+			}
+			lines = append(lines, fmt.Sprintf("- PR #%d repo=<code>%s</code>: %s",
+				wf.PRNumber, html.EscapeString(wf.RepoID), html.EscapeString(wf.FailureReason)))
+			if wf.TGThreadID > 0 && s.cfg.Delivery.Telegram.ForumTopicsEnabled {
+				s.notifyPRShipResult(ctx, wf, "🚨 <b>Boot Recovery</b>: "+html.EscapeString(wf.FailureReason), true)
+			}
+		}
+		alert := "🚨 <b>Boot Recovery Alert: Interrupted Release/Deploy Workflows Parked</b>\n" +
+			strings.Join(lines, "\n")
+		if r := []rune(alert); len(r) > 3500 {
+			alert = string(r[:3500]) + "…"
+		}
+		_ = s.sendGeneralMessage(ctx, alert, false, nil)
+	}
+	if incomplete, err := s.store.ListIncompleteDeploySnapshots(50); err == nil && len(incomplete) > 0 {
+		const maxLines = 10
+		var lines []string
+		for i, snap := range incomplete {
+			if i >= maxLines {
+				lines = append(lines, fmt.Sprintf("… and %d more incomplete deploy snapshots", len(incomplete)-maxLines))
+				break
+			}
+			lines = append(lines, fmt.Sprintf("- <code>%s</code> repo=<code>%s</code> state=<b>%s</b> target=<code>%s</code>",
+				html.EscapeString(snap.SnapshotID), html.EscapeString(snap.RepoID),
+				html.EscapeString(snap.State), html.EscapeString(snap.ExpectedVersion)))
+		}
+		alert := "🚨 <b>Boot Recovery Alert: Incomplete Deploy Snapshots Detected</b>\n" +
+			strings.Join(lines, "\n") + "\nManual verification or rollback recommended."
+		if r := []rune(alert); len(r) > 3500 {
+			alert = string(r[:3500]) + "…"
+		}
+		_ = s.sendGeneralMessage(ctx, alert, false, nil)
 	}
 	return nil
 }
@@ -454,6 +495,7 @@ func (s *Supervisor) RunDaemon(ctx context.Context) error {
 	}
 	s.startPRTopicCloseLoop(ctx)
 	go s.RunPRAuditLoop(ctx)
+	go s.RunPRShipLoop(ctx)
 
 	// Start autonomous background maintenance GC (orphan worktrees + WAL checkpoint)
 	if s.cfg.Autopilot.MaintenanceIntervalMinutes > 0 {
