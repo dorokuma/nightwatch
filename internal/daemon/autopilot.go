@@ -498,7 +498,7 @@ func (s *Supervisor) deliverAutopilotOutcome(ctx context.Context, card store.Dec
 		markup = map[string]any{"inline_keyboard": kb}
 	}
 	silent := !urgent && notifyMode == "silent_receipt"
-	_, _ = tc.SendHTML(ctx, tc.ChatID, delivery.RenderTelegramCardHTML(card, note), markup, silent)
+	_ = s.sendGeneralMessage(ctx, delivery.RenderTelegramCardHTML(card, note), silent, markup)
 }
 
 // RunMaintenance executes autonomous background hygiene (orphan worktree GC + SQLite log compaction + WAL checkpoint).
@@ -509,6 +509,7 @@ func (s *Supervisor) RunMaintenance(ctx context.Context) error {
 		if activeIDs, err := s.store.ActiveRunIDs(repoID); err == nil {
 			_, _ = s.worktree.ReconcileOrphans(ctx, repo.Path, s.cfg.WorktreesRootFor(repoID), activeIDs)
 		}
+		_ = s.ReconcilePRWorktreeOrphans(ctx, repo)
 	}
 	return s.store.RunMaintenance(nowMs)
 }

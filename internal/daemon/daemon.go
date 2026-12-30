@@ -21,6 +21,7 @@ import (
 	"github.com/dorokuma/nightwatch/internal/ingest"
 	"github.com/dorokuma/nightwatch/internal/playbook"
 	"github.com/dorokuma/nightwatch/internal/policy"
+	"github.com/dorokuma/nightwatch/internal/sandbox"
 	"github.com/dorokuma/nightwatch/internal/store"
 	"github.com/dorokuma/nightwatch/internal/watcher"
 	"github.com/dorokuma/nightwatch/internal/worktree"
@@ -51,6 +52,8 @@ type Supervisor struct {
 
 	tgHTTPOnce   sync.Once
 	tgHTTPClient *http.Client
+
+	prSandbox *sandbox.Runner
 }
 
 func NewSupervisor(cfg config.Config, st *store.Store, wt *worktree.Manager, eng agent.Engine, channels []delivery.Channel) (*Supervisor, error) {
@@ -88,6 +91,7 @@ func NewSupervisor(cfg config.Config, st *store.Store, wt *worktree.Manager, eng
 		bootUUID:    store.NewID("boot"),
 		cancels:     make(map[string]context.CancelFunc),
 		reviewers:   make(map[string]agent.Reviewer),
+		prSandbox:   sandbox.NewRunner(cfg.Sandbox),
 	}, nil
 }
 
@@ -139,6 +143,7 @@ func (s *Supervisor) BootRecover(ctx context.Context) error {
 			continue
 		}
 		_, _ = s.worktree.ReconcileOrphans(ctx, repo.Path, s.cfg.WorktreesRootFor(repoID), activeIDs)
+		_ = s.ReconcilePRWorktreeOrphans(ctx, repo)
 	}
 	return nil
 }
@@ -448,6 +453,7 @@ func (s *Supervisor) RunDaemon(ctx context.Context) error {
 		go watcher.RunLoop(ctx, w)
 	}
 	s.startPRTopicCloseLoop(ctx)
+	go s.RunPRAuditLoop(ctx)
 
 	// Start autonomous background maintenance GC (orphan worktrees + WAL checkpoint)
 	if s.cfg.Autopilot.MaintenanceIntervalMinutes > 0 {
@@ -477,9 +483,7 @@ func (s *Supervisor) RunDaemon(ctx context.Context) error {
 				case <-ctx.Done():
 					return
 				case <-dt.C:
-					if tc := s.telegramChannel(); tc != nil && strings.TrimSpace(tc.ChatID) != "" {
-						_, _ = tc.SendHTML(ctx, tc.ChatID, s.FormatDigestHTML(ctx), nil, true)
-					}
+					s.sendGeneralMessage(ctx, s.FormatDigestHTML(ctx), true, nil)
 				}
 			}
 		}()
