@@ -160,32 +160,74 @@ general_thread_id = 0           # Optional General topic message_thread_id
 close_topic_after_hours = 24    # Auto-close PR Forum Topic after 24h (topic_close_due_ms)
 max_msgs_per_minute = 20        # Outbound Telegram send rate limit + HTTP 429 retry_after bounded backoff (<=3 retries, <=30s)
 
-# v0.2 Phase 2A multi-repo PR example (mutually exclusive with [repo]):
+# v0.2 multi-repository PR audit, release & transactional deploy example (mutually exclusive with [repo]):
 # [[repos]]
 # name = "my-service"
-# path = "."
+# path = "/srv/repos/my-service"
 # default_branch = "main"
 # remote_repo = "acme/my-service"
-# [repos.pr_poll]
-# enabled = true
-# interval_sec = 60             # >= 5 when enabled; Fail-Closed without remote_repo
-# include_drafts = false
-# labels = []                   # Optional label filter (any-match)
-# api_base_url = "https://api.github.com"
-# token_env = "NIGHTWATCH_GITHUB_READ_TOKEN"  # Read-PAT only; NEVER falls back to write token
-# [repos.audit]
-# enabled = true
-# gate_tier = "auto"           # auto | A | B | C (case-insensitive)
-# max_changed_files = 80
-# max_changed_lines = 2500
-# protected_paths = []          # Monotonic union with defaults + global [gate].protected_paths
-# [repos.watchers.log_tail]
-# paths = ["/var/log/my-service/error.log"]  # MUST be explicit per repo in multi-repo mode
+#
+#   [repos.pr_poll]
+#   enabled = true
+#   interval_sec = 60                           # >= 5 when enabled; requires remote_repo
+#   include_drafts = false
+#   labels = []                                 # Optional label filter (any-match)
+#   api_base_url = "https://api.github.com"
+#   token_env = "NIGHTWATCH_GITHUB_READ_TOKEN"  # Read-PAT only; never falls back to write token
+#
+#   [repos.audit]
+#   enabled = true
+#   gate_tier = "auto"                          # auto | A | B | C (case-insensitive)
+#   verify_cmd = "make check"
+#   max_changed_files = 80
+#   max_changed_lines = 2500
+#   protected_paths = []                        # Monotonic union with defaults + global [gate].protected_paths
+#
+#   [repos.release]
+#   enabled = true
+#   adapter_mode = "script_assets"              # "script_assets" (Mode A) | "tag_triggers_ci" (Mode B1)
+#   release_check_cmd = "./scripts/release-check.sh"
+#   assets_glob = ["*.tar.gz", "*.sha256"]      # Mode A relative globs inside staged output dir
+#   tag_prefix = "v"
+#
+#   [repos.deploy]
+#   enabled = true
+#   strategy = "archive_install"                # "archive_install" | "binary_swap" | "command"
+#   install_cmd = "bash ./install.sh"           # For binary_swap, build & write to $NIGHTWATCH_STAGED_BIN
+#   target_paths = ["/opt/my-service/app"]      # Full-path pre-deploy backup & rollback targets (required)
+#   systemd_unit = ""                           # Optional; requires soak_sec >= 10 when set
+#   soak_sec = 15
+#   rollback_cmd = ""                           # Optional post-restore restart hook
+#
+#   [repos.healthcheck]
+#   http_url = ""                               # HTTP health endpoint (requires http_url or probe_cmd)
+#   probe_cmd = ""                              # Shell health command (receives $NIGHTWATCH_EXPECTED_VERSION)
+#   interval_sec = 5
+#   timeout_sec = 15
+#   soak_sec = 15
+#   expect_status = 200
+#
+#   [repos.watchers.log_tail]
+#   paths = ["/var/log/my-service/error.log"]   # Must be explicit per repo in multi-repo mode
+
+[sandbox]
+driver = "bwrap"                                # Non-root bubblewrap sandbox for PR audit stages (Linux; always --unshare-all)
+bwrap_path = "bwrap"
+fail_closed = true                              # Refuse PR audit if sandbox driver cannot isolate
+unshare_network = true                          # PR bwrap sandbox always enforces --unshare-all (LLM traffic via UDS relay)
+tmpfs_size_mb = 512
+ro_bind_paths = []
+allowed_tools = []                              # Empty allows all staged sandbox tools (pig, nw-relay, staticcheck, etc.); non-empty restricts staged tools by name
 
 [credentials]
-github_read_token_env = "NIGHTWATCH_GITHUB_READ_TOKEN"   # Read-PAT used by PR pollers / isolated git askpass
-github_write_token_env = "NIGHTWATCH_GITHUB_WRITE_TOKEN"  # Write-PAT strictly for release/deploy
-enforce_token_separation = true
+github_read_token_env = "NIGHTWATCH_GITHUB_READ_TOKEN"   # Read-PAT used by PR pollers / read-only git fetch
+github_write_token_env = "NIGHTWATCH_GITHUB_WRITE_TOKEN" # Write-PAT strictly for post-approval release push & GitHub Releases
+enforce_token_separation = true                          # Requires distinct non-empty read/write tokens when release/deploy enabled
+# Optional host-side UDS LLM relay env vars for sandboxed PR audit (never injected into sandbox):
+# NIGHTWATCH_LLM_UPSTREAM_URL (e.g. "http://127.0.0.1:4141/v1")
+# NIGHTWATCH_LLM_API_KEY      (injected by host relay only)
 
 [network]
-proxy_fallback_chain = []       # Ordered proxy fallback chain (loopback bypass enforced); applied to all watchers & Telegram
+# Ordered proxy fallback chain (loopback bypass always enforced; applied to watchers, releases & Telegram).
+# Explicit ["direct"] disables proxy fallback; leaving [] uses built-in local proxy fallback (127.0.0.1:7890 -> 13128 -> 13138 -> direct).
+proxy_fallback_chain = ["direct"]

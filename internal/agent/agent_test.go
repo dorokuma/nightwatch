@@ -3,6 +3,7 @@ package agent_test
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -158,6 +159,61 @@ printf '{"type":"agent_settled","cost_usd":0.02}\n'
 			if !strings.Contains(argsStr, mustFlag) {
 				t.Fatalf("expected pig invocation to contain %q, got:\n%s", mustFlag, argsStr)
 			}
+		}
+	})
+
+	t.Run("pig bwrap masks symlinked HOME .ssh target cleanly", func(t *testing.T) {
+		if !agent.HasBwrap() {
+			t.Skip("bwrap unavailable on this host")
+		}
+		if err := exec.Command("bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-pid", "--", "/bin/true").Run(); err != nil {
+			t.Skipf("bwrap user/pid namespace unavailable in this environment: %v", err)
+		}
+		wtDir := t.TempDir()
+		tmpDir := t.TempDir()
+		realSSH := filepath.Join(t.TempDir(), "real-ssh")
+		if err := os.MkdirAll(realSSH, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(realSSH, "canary"), []byte("HIDDEN"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fakeHome := t.TempDir()
+		if err := os.Symlink(realSSH, filepath.Join(fakeHome, ".ssh")); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("HOME", fakeHome)
+
+		fakePig := filepath.Join(wtDir, "fake-pig-ssh")
+		script := `#!/bin/sh
+if [ -e "` + filepath.Join(fakeHome, ".ssh", "canary") + `" ]; then
+  echo "CANARY_VISIBLE" >&2
+  exit 77
+fi
+printf '{"type":"session_start"}\n'
+printf '{"type":"message_update","delta":"{\"root_cause\":\"ok\",\"commit_summary\":\"fix: ok\"}"}\n'
+printf '{"type":"agent_settled","cost_usd":0.01}\n'
+`
+		if err := os.WriteFile(fakePig, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		eng, err := agent.NewFromConfig(config.AgentConfig{Engine: "pig", Command: fakePig})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := eng.Propose(context.Background(), agent.ProposeRequest{
+			RunID:        "nw_pig_symlink_ssh",
+			Attempt:      1,
+			WorktreePath: wtDir,
+			TmpDir:       tmpDir,
+			Title:        "symlink ssh test",
+			VerifyCmd:    "true",
+		})
+		if err != nil {
+			t.Fatalf("pig propose under symlinked HOME/.ssh failed: %v", err)
+		}
+		if res.RootCause != "ok" {
+			t.Fatalf("unexpected result: %+v", res)
 		}
 	})
 }

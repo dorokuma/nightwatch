@@ -1,6 +1,6 @@
-# Nightwatch 架构设计蓝图（Architecture Blueprint v0.1）
+# Nightwatch 架构设计蓝图（Architecture Blueprint v0.2）
 
-> **一句话定位**：Nightwatch 是一个零外部集群依赖、单静态二进制（Go + SQLite WAL）的事件驱动研发后台自治守护进程（Event-Driven Dev Autopilot Daemon）。它在不打扰开发者主工作区的前提下，静默消费 CI 失败与异常日志流，穿过五层防死循环与双计时器防抖漏斗，在外部隔离 `git worktree` 中调度可插拔无头 Coding Agent 引擎，强制通过防篡改确定性门禁（`make check`），并将结果浓缩为一屏高信噪比审批决策卡片实现 10 秒闭环。
+> **一句话定位**：Nightwatch 是一个零外部集群依赖、单静态二进制（Go + SQLite WAL）的事件驱动研发自治与 PR 全链路交付守护进程。它在不打扰开发者主工作区的前提下，同时覆盖两类后台闭环：一是消费 CI/日志/健康信号在外部隔离 `git worktree` 中自动修复缺陷；二是跨多仓自动发现 GitHub PR，在非 root 无网 `bwrap` 沙箱中执行确定性门禁与多角色审计，经 Telegram Forum Topics（`1 PR = 1 Topic`）由人拍板后，完成本地先行验证合入、GitHub Release 发布与带全路径快照、健康/稳定期探针及旧版复检回滚的事务化生产部署。
 
 ---
 
@@ -82,8 +82,15 @@ nightwatch/
 │   ├── agent/               # AgentEngine 窄接口 + agy/pig/pi/claude/codex/exec + 跨引擎自动容灾（FallbackEngine）+ 只读对抗 Diff 评审
 │   ├── gate/                # Pre-Gate 受保护路径审计、多次连绿防抖执行（verify_repeats）、Secret Scrubber、Post-Gate 防作弊与 4D 震荡检测
 │   ├── delivery/            # 五段式决策卡片、富格式 Telegram HTML 卡片、Forum Topics + 高密度 PR 决策卡 + 隔离意图分类器、ForceReply Refine、全套斜杠指令（含 /prs /digest /memory）与长轮询控制面
+│   ├── sandbox/             # Linux 非 root 无网 bwrap 沙箱（root 宿主走 setpriv 62000-64999 临时 UID；非 root 宿主走 --unshare-user）+ overlayfs 工作层 + 宿主侧 UDS LLM 转发代理
+│   ├── audit/               # PR 零信任审计编排：Go 确定性 Pre-Gate + 沙箱构建验证 + 多角色 reviewer/oracle（pig --mode rpc）+ 非 LLM jev 分诊
+│   ├── release/             # 本地先行验证 squash 合入（纯英文 ASCII Conventional Commit）、SemVer/CHANGELOG 升级、Mode A（script_assets）与 Mode B1（tag_triggers_ci）发版引擎
+│   ├── deploy/              # 事务化部署引擎（archive_install / binary_swap / command）：全路径快照、多跳防逃逸 tar 解压、HTTP/命令探针、稳定期观测与旧版健康复检原子回滚
+│   ├── jev/                 # 非 LLM 分类器客户端（contract_lint / return_triage / gate_scan，失败降级人工核验不阻塞）
+│   ├── netutil/             # 代理回退链 HTTP 客户端（强制回环直连绕过）
 │   ├── doctor/              # 宿主机与仓库确定性体检（Git >= 2.38、agy/pig 引擎探测、门禁校验、栈自动探测）
-│   └── daemon/              # 无头主调度循环、基线抖动盾、8 环零介入 Autopilot 闭环编排（含 Post-Apply 自动回滚）、定时维护与低噪日报
+│   └── daemon/              # 无头主调度循环、基线抖动盾、8 环零介入 Autopilot 闭环编排、PR 审计/发版/部署工作协程、启动恢复、孤儿清理与低噪日报
+├── deploy/                  # systemd 服务模板（nightwatch.service 与 nightwatch-alert@.service）
 └── docs/                    # 调研报告 (research/01..06)、架构决策记录 (adr/0001..0004) 与本文档
 ```
 
@@ -181,15 +188,54 @@ nightwatch/
 | `autonomous_artifacts` | `artifact_key` (`kind:value`, 如 `commit:<sha>`) | 记录 Nightwatch 自身生成的一切 Commit/Branch/PR 及其 `hop_count`，支撑 L4 间接因果环路拦截 |
 | `fingerprint_circuits` | `(repo_id, fault_fingerprint)` | 指纹级连续失败计数、`CLOSED/OPEN/HALF_OPEN` 状态、`open_until_ms` 与 `last_failed_base_sha` |
 | `suppressions` | `(repo_id, fault_fingerprint)` | 用户执行 `Reject & Mute` 或完成任务后的冷却静默截止时间 |
+| `pr_workflows` | `workflow_id` + `UNIQUE(repo_id, pr_number)` | v0.2 PR 审计/审批/合入/发版/部署全生命周期状态、Head-Drift `rev`/`fencing_token`、TG Topic/卡片绑定与 24h 自动归档定时 |
+| `pending_prompts` | `prompt_id` | 跨重启持久化的 Telegram `ForceReply` 补充意见/追问上下文（按 `expected_rev` + `expected_head_sha` 防错绑） |
+| `repo_exclusive_locks` | `repo_id` | 单仓级发版/部署/回滚/GC 排他互斥锁（带单调 `fencing_token` 墓碑与 `(workflow_id, operation, holder_boot_uuid)` 防重入） |
+| `release_records` | `release_id` | 本地验证与远端发版台账（`PLANNED -> STAGED_LOCAL -> PUSHED -> RELEASE_PUBLISHED -> VERIFIED / FAILED`） |
+| `deploy_snapshots` | `snapshot_id` | 事务化部署全路径备份清单、探针/稳定期/回滚报告与跨世代 `pd` 校验依据 |
 
 ---
 
-## 5. 安全威胁模型总结（Security Threat Model）
+## 5. v0.2 零信任 PR 审计、本地先行发版与事务化部署架构
+
+### 5.1 非 root 无网 `bwrap` 沙箱与 UDS LLM 中继（`internal/sandbox` + `internal/audit`）
+
+- **Pre-Gate 与提级**：在进入构建前由 Go 确定性扫描全部变更路径（支持 `-c core.quotePath=false`、`git mv`、可执行位/符号链接/子模块模式与 `.gitmodules` 隐藏检查）；命中受保护控制面路径直接进入终态 `BLOCKED_PROTECTED_PATH`（仅允许 `px` 拒绝）。
+- **内核级隔离**：PR 构建/测试与多角色 `reviewer`/`oracle`（`pig --mode rpc`）运行在无网（`--unshare-all`）、独立 PID 命名空间、overlayfs 隔离工作目录（`--overlay-src ... --tmp-overlay /work`）的 `bwrap` 沙箱内。以 `root` 启动守护进程时，宿主通过 `setpriv --reuid/--regid` 为每阶段切换独立非 root 临时 UID（`62000-64999`）；以非 root 账号（如推荐模板 `User=nightwatch`）启动时，退回非特权 `bwrap --unshare-user` 在服务账号自身 UID 下隔离（不提供 62000-64999 跨阶段 UID 切分，且 v0.2.0 默认阶段工具定位尚需非 `/root` 可读路径或 `User=root`）。
+- **零密钥入沙箱**：宿主机启动仅绑定私有 `0700` 目录 / `0600` 权限 Unix Domain Socket 的 LLM 转发代理，沙箱内仅见指向 UDS 的占位配置，真实上游 URL（`NIGHTWATCH_LLM_UPSTREAM_URL`）与 API Key（`NIGHTWATCH_LLM_API_KEY`）永不进入沙箱进程或环境变量。
+
+### 5.2 本地先行发版与事务化部署（`internal/release` + `internal/deploy` + `internal/daemon/pr_ship_worker.go`）
+
+1. **推送前零远端污染**：在独立 `release-worktrees/<repo>/rel-*` 中执行本地 squash 合入（纯英文 ASCII Conventional Commit）、SemVer/子模块 `VERSION` 与 `CHANGELOG.md` 升级、以及完整的本地 `make check` / `release-check.sh` 校验；同时预检宿主工作区干净、无其它 worktree 检出目标分支且本地分支相对 `origin/<base>` 无未推送分叉提交（`ErrHostBranchDiverged`）。全部通过后才创建短生命周期 `GIT_ASKPASS` 执行 `git push --atomic`（脚本执行期磁盘零 Write PAT 明文）。
+2. **双发版适配器**：
+   - **Mode A（`script_assets`）**：执行 `./scripts/release-check.sh --out <stagingDir>`，用 `os.Lstat` 与 `O_NOFOLLOW` 拒绝任何软链或非常规资产后直传 GitHub Release 并运行 `--published` 复验。
+   - **Mode B1（`tag_triggers_ci`）**：执行本地 `./scripts/release-check.sh` 后原子推送分支与 tag，轮询 GitHub Release 直到 CI 产齐平台二进制与 `SHA256SUMS`。
+3. **事务化部署与旧版健康复检（Iron Rule 7）**：
+   - `archive_install` 使用逐段跟随软链的多跳防逃逸 tar 解压器（`resolveTarSymlinkInsideRoot`，建时与解压后双检）；`binary_swap` 先完成全路径备份快照，再在同文件系统私有 `0700` 目录以 `O_CREATE|O_EXCL|O_NOFOLLOW` 暂存并在打开的 fd 上 `Chmod(0o755)` 后原子 `rename`（绝不向构建命令暴露活目标路径环境变量）。
+   - 换版后强制执行主动健康探针与稳定期（soak）观测；任一步失败触发独立 2 分钟 `context.Background()` 自动回滚（不受 Go 请求 ctx 取消打断；但宿主机进程退出或 `systemctl stop` 仍会终止在途回滚，须由 `BootRecover` 告警收敛），且仅当旧版本恢复后健康复验通过才记 `ROLLED_BACK`，否则升级 `ROLLBACK_FAILED_MANUAL` 最高级别告警。
+   - Telegram `pd` 应急回滚受仓库排他锁、跨世代守卫（禁止旧 PR 快照覆写更新世代）、回滚前安全备份（`pre-rb-*`）与防上游关 PR 篡改守卫保护。
+
+---
+
+## 6. 运行拓扑不变量与安全威胁模型（Security & Operational Boundaries）
+
+### 6.1 单活守护进程不变量（Single-Active Daemon Invariant）
+
+- 每个 `daemon.state_dir` 及其下的 `state.db` 严格遵循**单活实例（Single-Active Daemon）**部署拓扑：同一时刻只能有一个 `nightwatch daemon` 进程持有该状态目录。
+- `BootRecover` 会依据当前进程新生成的 `boot_uuid` 将残留的旧 `boot_uuid` 在途任务（`MERGING`/`RELEASING`/`DEPLOYING` 与孤儿审计任务）收敛为可重试或 `BLOCKED` 告警；因此严禁并发启动第二个指向同一 `state_dir` 的 `nightwatch daemon` 进程。
+
+### 6.2 审批后发版/部署同 UID 残余边界（Post-Approval Same-UID Boundary）
+
+- **审批前（PR 审计阶段）**：完全处于非 root 临时 UID 无网 `bwrap` 沙箱与 UDS 转发隔离之下，PR 不可信代码接触不到任何宿主机文件、GitHub PAT 或 LLM API Key。
+- **审批后（人机确认后的发版与部署阶段）**：Nightwatch 会剥离发版/部署子进程环境变量中的凭据并将 `GIT_ASKPASS` 限定在瞬时 `fetch`/`push` 窗口（脚本运行期磁盘零 askpass 明文），但已获人类批准合入的仓库脚本（`release-check.sh`、`install_cmd`、`rollback_cmd`）在当前版本与守护进程同 UID 运行。在同 UID 边界下，操作系统不阻止子进程读取 `/proc/$PPID/environ`；因此**审批阶段必须确保仓内发版/安装脚本变动已通过受保护路径与人工审阅**，生产部署建议使用最小权限专用账号与细粒度单仓 Write PAT。
+
+### 6.3 安全威胁模型总结
 
 | 威胁向量 | 防御机制所在模块与代码硬边界 |
 | :--- | :--- |
-| **恶意 Issue/报错日志 Prompt Injection 诱导篡改 `Makefile` 执行宿主机 RCE** | `internal/gate` Pre-Gate 阶段在宿主调用 `make check` **之前**扫描全部变更路径，触碰 `Makefile` / `.github/**` / `.nightwatch*` 直接拒绝执行并回滚。 |
-| **Agent 窃取或通过测试输出外泄宿主环境变量密钥** | `internal/agent` 子进程环境白名单脱敏（剥离 `GITHUB_TOKEN`/`SSH_AUTH_SOCK`/`AWS_*` 等）+ `internal/gate` 输出流 `SecretScrubber` 脱敏。 |
+| **恶意 PR/报错日志 Prompt Injection 诱导篡改控制面触发宿主机 RCE** | `internal/gate` 与 `internal/audit` Pre-Gate 扫描全部变更路径（含 rename/symlink/submodule），命中受保护路径直接阻断（PR 进终态 `BLOCKED_PROTECTED_PATH`）。 |
+| **PR 审计阶段窃取宿主机文件、GitHub PAT 或 LLM Key** | `internal/sandbox` 无网 `--unshare-all` + `--tmpfs /` + overlayfs + 宿主侧 UDS LLM 中继（沙箱内零凭据；`root` 启动时叠加 `setpriv` 62000-64999 临时 UID，非 root 推荐模板 `User=nightwatch` 走 `--unshare-user` 服务账号 UID，无跨阶段 UID 切分）。 |
+| **Mode A 发版脚本或解压归档通过软链外泄/覆写宿主机文件** | `internal/release` 暂存资产逐段 `Lstat` + `O_NOFOLLOW`；`internal/deploy` tar 逐段软链解析（正逆序双检）+ `binary_swap` 私有 `0700` `O_EXCL|O_NOFOLLOW` 暂存与 fd 级 `Chmod`。 |
 | **Agent 删单测或加 `.skip` 骗过退出码 `0`（Reward Hacking）** | `internal/gate` Post-Gate Diff 审计器硬拦截测试文件删除与跳过/静默原语净增。 |
 | **自触发事件风暴或 LLM 多轮死循环刷爆账单** | `internal/ingest` 5 层防环（`max_autonomous_hops=1`）+ `internal/store` 微美元四维预算硬断路器 + 指纹半开退避断路器。 |
-| **后台合入破坏开发者正在编辑的脏文件或导致 `.git/index` 反向失步** | `internal/worktree` `git merge-tree --write-tree` 预检 + `git worktree list --porcelain` 检出感知三路安全合入。 |
+| **错误部署、旧卡 `pd` 误点或上游关 PR 破坏线上服务与回滚通道** | `internal/deploy` 全路径快照 + 健康/稳定期探针 + 独立 2 分钟回滚上下文与旧版复验；`internal/daemon` 跨世代守卫 + 上游关 PR 白名单防护。 |

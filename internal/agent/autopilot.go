@@ -94,20 +94,33 @@ func maybeWrapWithBwrap(bin string, args []string, wtPath, tmpDir string) (strin
 		"--bind", tmpDir, tmpDir,
 		"--die-with-parent",
 	}
-	if home, hErr := os.UserHomeDir(); hErr == nil && home != "" {
-		for _, secretDir := range []string{".ssh", ".aws", ".config/gh", ".docker"} {
-			full := filepath.Join(home, secretDir)
-			if st, sErr := os.Stat(full); sErr == nil && st.IsDir() {
-				wrapped = append(wrapped, "--tmpfs", full)
-			}
+	seenMask := make(map[string]bool)
+	addMask := func(path string, isDir bool) {
+		resolved, rErr := filepath.EvalSymlinks(path)
+		if rErr != nil {
+			return
 		}
-		for _, secretFile := range []string{".git-credentials", ".netrc"} {
-			full := filepath.Join(home, secretFile)
-			if st, sErr := os.Stat(full); sErr == nil && !st.IsDir() {
-				wrapped = append(wrapped, "--ro-bind", "/dev/null", full)
-			}
+		info, sErr := os.Stat(resolved)
+		if sErr != nil || info.IsDir() != isDir || seenMask[resolved] {
+			return
+		}
+		seenMask[resolved] = true
+		if isDir {
+			wrapped = append(wrapped, "--tmpfs", resolved)
+		} else {
+			wrapped = append(wrapped, "--ro-bind", "/dev/null", resolved)
 		}
 	}
+	if home, hErr := os.UserHomeDir(); hErr == nil && home != "" {
+		for _, maskDir := range []string{".ssh", ".aws", ".config/gh", ".docker"} {
+			addMask(filepath.Join(home, maskDir), true)
+		}
+		for _, maskFile := range []string{".git-credentials", ".netrc"} {
+			addMask(filepath.Join(home, maskFile), false)
+		}
+	}
+	// Always mask /etc/nightwatch (even when HOME is unset) so pig/pi defect-repair runs cannot read daemon env files.
+	addMask("/etc/nightwatch", true)
 	wrapped = append(wrapped, "--", bin)
 	wrapped = append(wrapped, args...)
 	return bwrapPath, wrapped
