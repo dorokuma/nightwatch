@@ -120,20 +120,22 @@ func (s *Supervisor) ProcessNextPRWorkflow(ctx context.Context) (bool, error) {
 		// rather than immutable PRStateFailed, so operator can inspect/retry (pr) or reject (px),
 		// and Head-Drift on a new PR commit automatically resets and re-audits.
 		scrubbed := gate.ScrubSecrets(runErr.Error(), s.cfg.CollectSecretValues())
-		mustFix := "audit pipeline error (fail-closed): " + scrubbed
+		mustFix := "审计流程异常（已自动拦截）：" + scrubbed
+		summary := "审计流程异常（已自动拦截）：本次 PR 审计未能正常完成，已自动阻止直接合入，请点击「提修改意见」重试或点击「拒绝」。"
 		ev := audit.GoGateEvidence{
 			VerifyPassed: false,
 			ExitCode:     -1,
 			Tier:         "C",
-			Summary:      mustFix,
+			Summary:      summary,
 			MustFix:      []string{mustFix},
 		}
 		rep := audit.AuditReport{
 			Tier:              "C",
+			Summary:           summary,
 			MustFix:           []string{mustFix},
-			GoEvidenceSummary: mustFix,
+			GoEvidenceSummary: summary,
 			ReviewerVerdict:   "DEGRADED",
-			MarkdownReport:    "# PR Audit Error\n\n- " + mustFix + "\n",
+			MarkdownReport:    "# PR 审计异常报告\n\n" + summary + "\n\n- " + mustFix + "\n",
 		}
 		evB, _ := json.Marshal(ev)
 		repB, _ := json.Marshal(rep)

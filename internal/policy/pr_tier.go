@@ -2,7 +2,6 @@ package policy
 
 import (
 	"bufio"
-	"fmt"
 	"path"
 	"regexp"
 	"strings"
@@ -170,17 +169,18 @@ func appendUniquePR(dst []string, item string) []string {
 }
 
 // DetectNonBugfixItems identifies external-PR feature/UI/style/refactor/perf signals that
-// must be enumerated as NB* waiver items in the approval card (forcing pw confirmation).
+// must be enumerated as waiver items in the approval card (forcing pw confirmation).
 func DetectNonBugfixItems(summary PRDiffSummary) []string {
 	var items []string
 	if !summary.IsExternal {
 		return items
 	}
 	if reNonBugfixTitle.MatchString(summary.PRTitle) {
-		items = append(items, "NB1: non-bugfix conventional commit prefix in PR title ("+strings.TrimSpace(summary.PRTitle)+")")
+		items = append(items, "标题属于非修故障类型（"+strings.TrimSpace(summary.PRTitle)+"）")
 	}
 	var newSourceFiles, cssOrUI, exports int
 	curFile := ""
+	uiSampleFile := ""
 	scanner := bufio.NewScanner(strings.NewReader(summary.UnifiedDiff))
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -193,43 +193,40 @@ func DetectNonBugfixItems(summary PRDiffSummary) []string {
 			if p != "" && !isPRTestFile(p) && !isDocOrCommentOrSVGPath(p) {
 				newSourceFiles++
 				if newSourceFiles <= 3 {
-					items = append(items, "NB: added non-test source file "+p)
+					items = append(items, "新增非测试文件："+p)
 				}
 			}
 		}
 		if isPRDocOrUIAsset(curFile) && strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++") {
 			cssOrUI++
+			if uiSampleFile == "" {
+				uiSampleFile = normalizePRPath(curFile)
+			}
 		}
 		if strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++") && reExportSignal.MatchString(line) {
 			exports++
 		}
 	}
 	if cssOrUI > 0 {
-		items = append(items, "NB: CSS/HTML/layout/SVG presentation changes ("+curFile+")")
+		if uiSampleFile == "" {
+			uiSampleFile = normalizePRPath(curFile)
+		}
+		items = append(items, "包含界面样式、布局或图标视觉改动（如 "+uiSampleFile+"）")
 	}
 	if exports > 0 {
-		items = append(items, "NB: new exported symbol/command/configuration added")
+		items = append(items, "新增了对外功能入口、命令或配置项")
 	}
 	body := strings.ToLower(summary.PRBody)
 	for _, kw := range []string{"new feature", "adds support for", "redesign", "refactor", "improves performance", "new option", "new config"} {
 		if strings.Contains(body, kw) {
-			items = append(items, "NB: PR description mentions "+kw)
+			items = append(items, "说明文字提及新增特性或重构（"+kw+"）")
 			break
 		}
 	}
-	// Stable NB* numbering for the approval card's per-item confirmation.
-	out := make([]string, 0, len(items))
-	for i, it := range items {
-		if strings.HasPrefix(it, "NB1:") {
-			out = append(out, it)
-			continue
-		}
-		out = append(out, fmt.Sprintf("NB%d: %s", len(out)+1, strings.TrimPrefix(it, "NB: ")))
-		if i > 10 {
-			break
-		}
+	if len(items) > 10 {
+		items = items[:10]
 	}
-	return out
+	return items
 }
 
 func isPRTestFile(p string) bool {

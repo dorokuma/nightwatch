@@ -59,8 +59,23 @@ func TestFormatPRDecisionCardHTML_HardButtonGatesAndEscaping(t *testing.T) {
 	}
 	// Clean: pa/pm/pb/pr/px
 	text, markup := delivery.FormatPRDecisionCardHTML(base)
-	if len([]rune(text)) > 4096 {
-		t.Fatalf("HTML exceeded 4096 runes: %d", len([]rune(text)))
+	if !strings.Contains(text, "待你拍板") || !strings.Contains(text, "自动化体检：") {
+		t.Fatalf("expected Chinese badge/gate labels, got: %s", text)
+	}
+	if !strings.Contains(text, "提交者") || !strings.Contains(text, "拟发版本 <code>1.2.3</code>") ||
+		!strings.Contains(text, "风险档位 <code>低风险</code>") {
+		t.Fatalf("expected Chinese contributor, tier and semver labels, got: %s", text)
+	}
+	for _, forbidden := range []string{"(patch)", "(minor)", "(major)", "非修 Bug", ".md"} {
+		if strings.Contains(text, forbidden) {
+			t.Fatalf("decision card must not contain %q, got: %s", forbidden, text)
+		}
+	}
+	if !strings.Contains(text, "本次费用") {
+		t.Fatalf("nonzero cost must be rendered, got: %s", text)
+	}
+	if strings.Contains(text, "$0.0000") {
+		t.Fatalf("zero cost must not render $0.0000, got: %s", text)
 	}
 	if strings.Contains(text, "<script>") || strings.Contains(text, "<img src=x>") {
 		t.Fatalf("untrusted PR text was not HTML-escaped: %s", text)
@@ -71,14 +86,51 @@ func TestFormatPRDecisionCardHTML_HardButtonGatesAndEscaping(t *testing.T) {
 			t.Fatalf("clean card missing %s: %v", want, acts)
 		}
 	}
-	// BLOCKED_PROTECTED_PATH: ONLY px, regardless of other fields.
+	// DISCOVERED / AWAITING_TG_ANSWER get explicit badges instead of the default "正在自动审计".
+	for _, tc := range []struct{ state, badge string }{
+		{store.PRStateDiscovered, "🔎 <b>已发现新合并请求</b>"},
+		{store.PRStateAwaitingTGAnswer, "💬 <b>等待你回复确认</b>"},
+	} {
+		st := base
+		st.State = tc.state
+		text, _ := delivery.FormatPRDecisionCardHTML(st)
+		if !strings.Contains(text, tc.badge) || strings.Contains(text, "正在自动审计") {
+			t.Fatalf("state %s must show badge %q, got: %s", tc.state, tc.badge, text)
+		}
+	}
+	// BLOCKED_PROTECTED_PATH: plain-Chinese explanation and no misleading 拟发版本.
 	blocked := base
 	blocked.State = store.PRStateBlockedProtected
+	blocked.ProposedSemver = ""
+	blocked.ExecutiveSummary = "本次改动触碰了受保护的关键配置或控制文件，系统已自动拦截，禁止合入；请先移除这类改动再重新提交。"
 	blocked.ProtectedPathsHit = []string{"Makefile"}
-	_, markup = delivery.FormatPRDecisionCardHTML(blocked)
+	text, markup = delivery.FormatPRDecisionCardHTML(blocked)
+	if strings.Contains(text, "拟发版本") || !strings.Contains(text, "系统已自动拦截") || !strings.Contains(text, "Makefile") {
+		t.Fatalf("BLOCKED_PROTECTED_PATH must hide 拟发版本 and show plain-Chinese block, got: %s", text)
+	}
 	acts = collectCallbacks(markup)
 	if len(acts) != 1 || acts[0] != "px" {
 		t.Fatalf("BLOCKED_PROTECTED_PATH must render ONLY px, got %v", acts)
+	}
+	// Empty semver falls back to 补丁版 (consistent with the confirm dialog).
+	cleanEmptySemver := base
+	cleanEmptySemver.ProposedSemver = ""
+	text, _ = delivery.FormatPRDecisionCardHTML(cleanEmptySemver)
+	if !strings.Contains(text, "拟发版本 <code>补丁版</code>") || strings.Contains(text, "默认补丁版") {
+		t.Fatalf("empty semver must render 补丁版, got: %s", text)
+	}
+	// Terminal / blocked states must never show 拟发版本.
+	for _, state := range []string{
+		store.PRStateBlockedProtected, store.PRStateBlocked, store.PRStateDeployed,
+		store.PRStateRejected, store.PRStateClosedUpstream,
+		store.PRStateDiscovered, store.PRStateAwaitingTGAnswer,
+	} {
+		st := base
+		st.State = state
+		text, _ := delivery.FormatPRDecisionCardHTML(st)
+		if strings.Contains(text, "拟发版本") {
+			t.Fatalf("state %s must not render 拟发版本, got: %s", state, text)
+		}
 	}
 	// MustFix: no pa/pw/pm/pb, only pr + px.
 	mustFix := base
@@ -98,14 +150,18 @@ func TestFormatPRDecisionCardHTML_HardButtonGatesAndEscaping(t *testing.T) {
 	if hasAction(acts, "pa") {
 		t.Fatalf("waiver card MUST NOT render pa: %v", acts)
 	}
-	for _, want := range []string{"pw", "pm", "pb", "pr", "px", "NB1", "SF1", "C1"} {
-		if want == "NB1" || want == "SF1" || want == "C1" {
-			if !strings.Contains(text, want) {
-				t.Fatalf("waiver checklist missing %s in body", want)
-			}
-		} else if !hasAction(acts, want) {
+	for _, want := range []string{"⚠️ 非修故障改动", "🛠 建议优化", "📥 后续备忘"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("waiver checklist missing %s in body", want)
+		}
+	}
+	for _, want := range []string{"pw", "pm", "pb", "pr", "px"} {
+		if !hasAction(acts, want) {
 			t.Fatalf("waiver card missing %s: %v", want, acts)
 		}
+	}
+	if strings.Contains(text, "NB1 NB1:") || strings.Contains(text, "<code>NB1</code> NB1:") {
+		t.Fatalf("duplicated NB1 numbering in card: %s", text)
 	}
 	// Oversized untrusted text truncated below 4096 runes.
 	long := base
@@ -140,12 +196,67 @@ func TestFormatPRDecisionCardHTML_HardButtonGatesAndEscaping(t *testing.T) {
 	kb, _ := markup["inline_keyboard"].([][]delivery.TelegramInlineButton)
 	foundAcceptMerge := false
 	for _, btn := range kb[0] {
-		if btn.Text == "✅ Accept Listed & Merge Only" {
+		if btn.Text == "✅ 接受改动·仅合入" {
 			foundAcceptMerge = true
 		}
 	}
 	if !foundAcceptMerge {
-		t.Fatalf("waiver pm button must read '✅ Accept Listed & Merge Only', got %+v", kb[0])
+		t.Fatalf("waiver pm button must read '✅ 接受改动·仅合入', got %+v", kb[0])
+	}
+}
+
+func TestFormatPRDecisionCardHTML_ExecutiveSummaryChineseAndNoDuplicateNumbering(t *testing.T) {
+	in := delivery.PRCardInput{
+		WorkflowID:       "prw_1234567890abcdef",
+		Rev:              2,
+		RepoName:         "demo",
+		PRNumber:         7,
+		PRTitle:          "优化首页加载",
+		PRAuthor:         "alice",
+		HeadSHA:          "deadbeefcafebabe",
+		GateTier:         "B",
+		State:            store.PRStateAwaitingTGDecision,
+		ProposedSemver:   "minor",
+		ExecutiveSummary: "这个改动给首页加了深色模式，并修复了按钮错位。建议确认界面变化后上线。",
+		NonBugfix:        []string{"NB1 NB1: 深色模式属于新增界面功能"},
+		MustFix:          []string{"MF1: 顶部导航在窄屏会溢出"},
+		CostUSDMicros:    0,
+	}
+	text, _ := delivery.FormatPRDecisionCardHTML(in)
+	if !strings.Contains(text, "📝 <b>白话说明与建议</b>\n") || !strings.Contains(text, in.ExecutiveSummary) {
+		t.Fatalf("ExecutiveSummary not rendered in Chinese block: %s", text)
+	}
+	if strings.Contains(text, "NB1 NB1:") || strings.Contains(text, "MF1 MF1:") ||
+		strings.Contains(text, "<code>NB1</code>") || strings.Contains(text, "<code>MF1</code>") {
+		t.Fatalf("prefix stripping failed, duplicated numbering found: %s", text)
+	}
+	if !strings.Contains(text, "深色模式属于新增界面功能") || !strings.Contains(text, "顶部导航在窄屏会溢出") {
+		t.Fatalf("cleaned item text missing: %s", text)
+	}
+	if strings.Contains(text, "$0.0000") || strings.Contains(text, "费用") {
+		t.Fatalf("zero cost must not render cost line: %s", text)
+	}
+	if !strings.Contains(text, "风险档位 <code>中风险</code>") || !strings.Contains(text, "拟发版本 <code>小版本</code>") {
+		t.Fatalf("expected Chinese tier and semver labels, got: %s", text)
+	}
+	for _, forbidden := range []string{"(patch)", "(minor)", "(major)", "非修 Bug", ".md"} {
+		if strings.Contains(text, forbidden) {
+			t.Fatalf("decision card must not contain %q, got: %s", forbidden, text)
+		}
+	}
+	// Pure-prefix checklist items must fall back to the original text instead of rendering empty lines.
+	prefixOnly := in
+	prefixOnly.NonBugfix = []string{"NB1 NB1:"}
+	prefixOnly.MustFix = nil
+	text, _ = delivery.FormatPRDecisionCardHTML(prefixOnly)
+	if !strings.Contains(text, "• NB1 NB1:\n") {
+		t.Fatalf("pure-prefix checklist item must fall back to raw text, got: %s", text)
+	}
+	// Escaped ExecutiveSummary must never inject raw HTML.
+	in.ExecutiveSummary = "<b>注入</b> & 建议"
+	text, _ = delivery.FormatPRDecisionCardHTML(in)
+	if strings.Contains(text, "<b>注入</b>") || !strings.Contains(text, "&lt;b&gt;注入&lt;/b&gt; &amp; 建议") {
+		t.Fatalf("ExecutiveSummary was not HTML-escaped: %s", text)
 	}
 }
 
@@ -173,8 +284,24 @@ func TestPRIntentClassifier_IsolatedInputAndConfirmationOnly(t *testing.T) {
 		t.Fatalf("expected REFINE, got %q", got)
 	}
 	text, markup := delivery.BuildConfirmApproveButton("prw_abcdef1234567890", 7, "1.2.3", false, false)
-	if !strings.Contains(text, "Confirm") {
-		t.Fatalf("expected confirmation prompt, got %q", text)
+	if !strings.Contains(text, "请确认你的决定") {
+		t.Fatalf("expected Chinese confirmation prompt, got %q", text)
+	}
+	for _, semverCase := range []struct{ in, want string }{
+		{"patch", "补丁版"}, {"minor", "小版本"}, {"major", "大版本"},
+		{"skip_release", "仅合入不发版"}, {"", "补丁版"}, {"1.2.3", "1.2.3"},
+	} {
+		_, mk := delivery.BuildConfirmApproveButton("prw_abcdef1234567890", 7, semverCase.in, false, false)
+		if kb, _ := mk["inline_keyboard"].([][]delivery.TelegramInlineButton); len(kb) != 1 || len(kb[0]) != 1 ||
+			!strings.Contains(kb[0][0].Text, semverCase.want) {
+			t.Fatalf("confirm label for %q must contain %q, got %+v", semverCase.in, semverCase.want, mk)
+		} else {
+			for _, forbidden := range []string{"(patch)", "(minor)", "(major)", "非修 Bug", ".md"} {
+				if strings.Contains(kb[0][0].Text, forbidden) {
+					t.Fatalf("confirm label for %q contains %q", semverCase.in, forbidden)
+				}
+			}
+		}
 	}
 	acts := collectCallbacks(markup)
 	if len(acts) != 1 || acts[0] != "pa" {
@@ -193,17 +320,17 @@ func TestPRIntentClassifier_IsolatedInputAndConfirmationOnly(t *testing.T) {
 		t.Fatalf("waiver merge-only confirm button must carry pm, got %v", acts)
 	}
 	if kb, _ := markup["inline_keyboard"].([][]delivery.TelegramInlineButton); len(kb) != 1 || len(kb[0]) != 1 ||
-		kb[0][0].Text != "✅ Confirm Accept Listed & Merge Only" {
+		kb[0][0].Text != "✅ 确认接受上述改动·仅合入" {
 		t.Fatalf("waiver merge-only confirm label mismatch: %+v", markup)
 	}
 	text, markup = delivery.BuildConfirmRejectButton("prw_abcdef1234567890", 7)
-	if !strings.Contains(text, "Confirm") {
-		t.Fatalf("expected reject confirmation prompt, got %q", text)
+	if !strings.Contains(text, "请确认拒绝此 PR") {
+		t.Fatalf("expected Chinese reject confirmation prompt, got %q", text)
 	}
 	if acts := collectCallbacks(markup); len(acts) != 1 || acts[0] != "px" {
 		t.Fatalf("confirm reject button must carry px only, got %v", acts)
 	}
-	if kb, _ := markup["inline_keyboard"].([][]delivery.TelegramInlineButton); kb[0][0].Text != "❌ Confirm Reject PR" {
+	if kb, _ := markup["inline_keyboard"].([][]delivery.TelegramInlineButton); kb[0][0].Text != "❌ 确认拒绝此 PR" {
 		t.Fatalf("confirm reject label mismatch: %+v", markup)
 	}
 }
@@ -274,8 +401,13 @@ func TestPRCardWhitelistStatesAndBoundedHTMLIntegrity(t *testing.T) {
 	if n := len([]rune(text)); n > 3700 {
 		t.Fatalf("card exceeded 3700 runes: %d", n)
 	}
-	if !strings.Contains(text, "… [truncated; full details in .md attachment]") {
+	if !strings.Contains(text, "… 内容过长已省略，完整细节请查看下方完整报告附件") {
 		t.Fatalf("oversized card must carry complete truncation note, got %d runes: %q", len([]rune(text)), text)
+	}
+	for _, forbidden := range []string{"(patch)", "(minor)", "(major)", "非修 Bug", ".md"} {
+		if strings.Contains(text, forbidden) {
+			t.Fatalf("oversized card must not contain %q", forbidden)
+		}
 	}
 	if strings.Count(text, "<") != strings.Count(text, ">") ||
 		strings.Contains(text, "&amp") && !strings.Contains(text, ";") {

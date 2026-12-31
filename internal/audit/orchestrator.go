@@ -6,11 +6,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/dorokuma/nightwatch/internal/config"
 	"github.com/dorokuma/nightwatch/internal/gate"
@@ -20,6 +22,11 @@ import (
 	"github.com/dorokuma/nightwatch/internal/store"
 	"github.com/dorokuma/nightwatch/internal/worktree"
 )
+
+// sandboxStagePreparer is the narrow seam used by Orchestrator.prepareStage.
+type sandboxStagePreparer interface {
+	PrepareWorktreeStage(sourceDir string, tools []string, opts sandbox.StageOptions) (*sandbox.Stage, func(), error)
+}
 
 // Orchestrator executes the deterministic Go evidence plane + sandboxed multi-role audit.
 type Orchestrator struct {
@@ -36,6 +43,8 @@ type Orchestrator struct {
 	UpstreamBaseURL string
 	// UpstreamKey is the host-only upstream key injected by HostLLMProxy.
 	UpstreamKey string
+	// stagePreparer is a test-only seam for injecting deterministic Stage 3 preparation failures.
+	stagePreparer sandboxStagePreparer
 }
 
 // GoGateEvidence is the authoritative deterministic gate plane persisted as GoGateEvidenceJSON.
@@ -54,6 +63,8 @@ type GoGateEvidence struct {
 // AuditReport is the merged multi-role + deterministic report persisted as AuditReportJSON.
 type AuditReport struct {
 	Tier              string       `json:"tier"`
+	Summary           string       `json:"summary,omitempty"`
+	ProposedSemver    string       `json:"proposed_semver,omitempty"`
 	MustFix           []string     `json:"must_fix"`
 	ShouldFix         []string     `json:"should_fix"`
 	NonBugfix         []string     `json:"non_bugfix"`
@@ -62,6 +73,10 @@ type AuditReport struct {
 	GoEvidenceSummary string       `json:"go_evidence_summary"`
 	ReviewerVerdict   string       `json:"reviewer_verdict"`
 	OracleVerdict     string       `json:"oracle_verdict"`
+	ReviewerSummary   string       `json:"reviewer_summary,omitempty"`
+	OracleSummary     string       `json:"oracle_summary,omitempty"`
+	ReviewerDetails   string       `json:"reviewer_details,omitempty"`
+	OracleDetails     string       `json:"oracle_details,omitempty"`
 	JevChecks         []jev.Result `json:"jev_checks,omitempty"`
 	MarkdownReport    string       `json:"markdown_report"`
 }
@@ -137,23 +152,25 @@ func (o *Orchestrator) Run(ctx context.Context, wf store.PRWorkflow, repo config
 	}
 	out.GateTier = tier
 	if pre.BlockedProtected {
+		blockedMustFix := []string{"本次改动触碰了受保护的关键配置或控制文件（如构建脚本、持续集成或发布配置），系统已自动拦截，禁止合入；请先移除这类改动再重新提交。"}
 		evidence := GoGateEvidence{
 			VerifyPassed:      false,
 			ExitCode:          126,
 			VerifyCmd:         "",
 			Tier:              tier,
 			ProtectedPathsHit: pre.ProtectedPathsHit,
-			Summary:           "PRE-GATE BLOCKED: protected control-plane paths touched; zero PR code or LLM executed",
-			MustFix:           []string{"protected control-plane path modification blocked"},
+			Summary:           "前置安全检查已拦截：改动触碰受保护的关键文件，未运行代码、测试或 AI 审查。",
+			MustFix:           blockedMustFix,
 		}
 		report := AuditReport{
 			Tier:              tier,
-			MustFix:           []string{"protected control-plane path modification blocked"},
+			Summary:           "本次改动触碰了受保护的关键配置或控制文件（如构建脚本、持续集成或发布配置），系统已自动拦截，禁止合入；请先移除这类改动再重新提交。",
+			MustFix:           append([]string{}, blockedMustFix...),
 			ProtectedPathsHit: pre.ProtectedPathsHit,
 			GoEvidenceSummary: evidence.Summary,
 			ReviewerVerdict:   "BLOCKED_PRE_GATE",
-			MarkdownReport: renderAuditMarkdown(markdownInput{Tier: tier, Evidence: evidence, Report: AuditReport{
-				Tier: tier, MustFix: evidence.MustFix, ProtectedPathsHit: pre.ProtectedPathsHit,
+			MarkdownReport: renderAuditMarkdown(markdownInput{Workflow: wf, Tier: tier, Evidence: evidence, Report: AuditReport{
+				Tier: tier, Summary: "本次改动触碰了受保护的关键配置或控制文件，系统已自动拦截，禁止合入；请先移除这类改动再重新提交。", MustFix: evidence.MustFix, ProtectedPathsHit: pre.ProtectedPathsHit,
 				GoEvidenceSummary: evidence.Summary,
 			}}),
 		}
@@ -193,7 +210,7 @@ func (o *Orchestrator) Run(ctx context.Context, wf store.PRWorkflow, repo config
 				ExitCode:     0,
 				VerifyCmd:    "",
 				Tier:         tier,
-				Summary:      "Tier A docs-only: skipped build verify_cmd; reviewer-only gate",
+				Summary:      "纯文档改动（低风险），免跑编译测试",
 			}
 		} else {
 			verifyArgs := []string{"/bin/sh", "-c", verifyCmd}
@@ -203,28 +220,38 @@ func (o *Orchestrator) Run(ctx context.Context, wf store.PRWorkflow, repo config
 				// a bogus verify_passed=false MustFix.
 				return out, ctx.Err()
 			}
-			secrets := o.Cfg.CollectSecretValues()
+			redactList := o.Cfg.CollectSecretValues()
 			if err != nil {
-				scrubbedErr := gate.ScrubSecrets(err.Error(), secrets)
+				scrubbedErr := gate.ScrubSecrets(err.Error(), redactList)
 				evidence = GoGateEvidence{
 					VerifyPassed: false, ExitCode: -1, VerifyCmd: verifyCmd, Tier: tier,
-					Summary: "sandbox execution failed: " + scrubbedErr,
-					MustFix: []string{"sandbox execution failed: " + scrubbedErr},
+					Summary: "沙箱执行异常：" + scrubbedErr,
+					MustFix: []string{"沙箱构建测试未能正常启动：" + scrubbedErr},
 				}
 			} else {
-				combined := gate.ScrubSecrets(execRes.Stdout+execRes.Stderr, secrets)
+				combined := gate.ScrubSecrets(execRes.Stdout+execRes.Stderr, redactList)
 				tail := gate.ExtractTailFirstExcerpt(combined, "sandbox.log", 4000)
+				passed := execRes.ExitCode == 0 && !execRes.TimedOut
+				sec := float64(execRes.DurationMs) / 1000.0
+				evSummary := fmt.Sprintf("测试与构建全部通过（耗时 %.1f 秒）", sec)
+				if !passed {
+					if execRes.TimedOut {
+						evSummary = fmt.Sprintf("测试与构建超时未通过（耗时 %.1f 秒）", sec)
+					} else {
+						evSummary = fmt.Sprintf("测试与构建未通过（退出码 %d，耗时 %.1f 秒）", execRes.ExitCode, sec)
+					}
+				}
 				evidence = GoGateEvidence{
-					VerifyPassed: execRes.ExitCode == 0 && !execRes.TimedOut,
+					VerifyPassed: passed,
 					ExitCode:     execRes.ExitCode,
 					VerifyCmd:    verifyCmd,
 					Tier:         tier,
-					Summary:      gate.ScrubSecrets(GateEvidenceSummary(execRes, tier, pre.ProtectedPathsHit), secrets),
+					Summary:      evSummary,
 					TailExcerpt:  tail,
 					DurationMs:   execRes.DurationMs,
 				}
 				if !evidence.VerifyPassed {
-					evidence.MustFix = []string{fmt.Sprintf("go gate verify_passed=false (exit=%d): deterministic %s failed", execRes.ExitCode, verifyCmd)}
+					evidence.MustFix = []string{fmt.Sprintf("自动化测试命令 %s 未通过（退出码 %d），不能直接合入", verifyCmd, execRes.ExitCode)}
 				}
 			}
 		}
@@ -232,8 +259,8 @@ func (o *Orchestrator) Run(ctx context.Context, wf store.PRWorkflow, repo config
 		scrubbedErr := gate.ScrubSecrets(stageErr.Error(), o.Cfg.CollectSecretValues())
 		evidence = GoGateEvidence{
 			VerifyPassed: false, ExitCode: -1, VerifyCmd: verifyCmd, Tier: tier,
-			Summary: "sandbox staging failed: " + scrubbedErr,
-			MustFix: []string{"sandbox staging failed: " + scrubbedErr},
+			Summary: "沙箱环境准备失败：" + scrubbedErr,
+			MustFix: []string{"沙箱环境准备失败：" + scrubbedErr},
 		}
 	}
 
@@ -258,22 +285,33 @@ func (o *Orchestrator) Run(ctx context.Context, wf store.PRWorkflow, repo config
 		if !evidence.VerifyPassed {
 			report.MustFix = appendUnique(report.MustFix, evidence.MustFix...)
 		}
+		report.Summary = buildExecutiveSummary(wf, report, evidence)
 		o.runJevChecks(ctx, &report, diffText, evidence)
+	}
+	// Even when sandbox stage preparation fails and no LLM role can run, persist a clear
+	// Chinese blocking summary so the decision card never shows an empty executive summary.
+	if strings.TrimSpace(report.Summary) == "" {
+		report.Summary = buildExecutiveSummary(wf, report, evidence)
 	}
 	if ctx.Err() != nil {
 		return out, ctx.Err()
 	}
-	report.MarkdownReport = renderAuditMarkdown(markdownInput{Tier: tier, Evidence: evidence, Report: report})
+	proposedSemver := normalizeProposedSemver(report.ProposedSemver, wf.ProposedSemver, len(report.NonBugfix) > 0, tier)
+	report.ProposedSemver = proposedSemver
+	report.MarkdownReport = renderAuditMarkdown(markdownInput{Workflow: wf, Tier: tier, Evidence: evidence, Report: report})
 
 	evJSON, _ := json.Marshal(evidence)
 	repJSON, _ := json.Marshal(report)
 	evStr, repStr := string(evJSON), string(repJSON)
-	if err := o.Store.UpdatePRWorkflowAuditArtifacts(wf.WorkflowID, wf.FencingToken,
-		store.PRWorkflowAuditPatch{
-			GateTier:           &tier,
-			GoGateEvidenceJSON: &evStr,
-			AuditReportJSON:    &repStr,
-		}, 0); err != nil {
+	patch := store.PRWorkflowAuditPatch{
+		GateTier:           &tier,
+		GoGateEvidenceJSON: &evStr,
+		AuditReportJSON:    &repStr,
+	}
+	if strings.TrimSpace(wf.ProposedSemver) == "" && proposedSemver != "" {
+		patch.ProposedSemver = &proposedSemver
+	}
+	if err := o.Store.UpdatePRWorkflowAuditArtifacts(wf.WorkflowID, wf.FencingToken, patch, 0); err != nil {
 		return out, err
 	}
 	if _, err := o.Store.TransitionPRWorkflowFenced(wf.WorkflowID, wf.FencingToken,
@@ -287,12 +325,16 @@ func (o *Orchestrator) Run(ctx context.Context, wf store.PRWorkflow, repo config
 }
 
 type markdownInput struct {
+	Workflow store.PRWorkflow
 	Tier     string
 	Evidence GoGateEvidence
 	Report   AuditReport
 }
 
 func (o *Orchestrator) prepareStage(sourceDir string) (*sandbox.Stage, func(), error) {
+	if o.stagePreparer != nil {
+		return o.stagePreparer.PrepareWorktreeStage(sourceDir, []string{"staticcheck", "herdr-app", "node", "verifier-expect-fail"}, sandbox.StageOptions{})
+	}
 	// Stage ONLY build/verify tools for deterministic Stage 3 Exec; pig and nw-relay are
 	// staged separately into st.RoleBin AFTER Exec finishes so PR code can never touch them.
 	execTools := []string{"staticcheck", "herdr-app", "node", "verifier-expect-fail"}
@@ -315,7 +357,7 @@ func (o *Orchestrator) runRoles(ctx context.Context, st *sandbox.Stage, wf store
 			if tier == "C" {
 				report.OracleVerdict = "DEGRADED"
 			}
-			report.MustFix = appendUnique(report.MustFix, "audit role runtime staging failed (fail-closed): "+err.Error())
+			report.MustFix = appendUnique(report.MustFix, "审计沙箱工具准备失败（已自动拦截）："+err.Error())
 			return
 		}
 		sockPath := filepath.Join(st.Run, "nw-llm.sock")
@@ -324,7 +366,7 @@ func (o *Orchestrator) runRoles(ctx context.Context, st *sandbox.Stage, wf store
 			SocketPath:      sockPath,
 			UpstreamBaseURL: upBase,
 			AllowedModels:   allowedModels,
-			MaxRequests:     60,
+			MaxRequests:     120,
 			UpstreamKey:     upKey,
 			SocketUID:       st.UID,
 			SocketGID:       st.GID,
@@ -334,7 +376,7 @@ func (o *Orchestrator) runRoles(ctx context.Context, st *sandbox.Stage, wf store
 			if tier == "C" {
 				report.OracleVerdict = "DEGRADED"
 			}
-			report.MustFix = appendUnique(report.MustFix, "host LLM UDS proxy start failed (fail-closed): "+pErr.Error())
+			report.MustFix = appendUnique(report.MustFix, "宿主机模型代理启动失败（已自动拦截）："+pErr.Error())
 			return
 		}
 		defer proxy.Close()
@@ -367,10 +409,10 @@ func (o *Orchestrator) runRoles(ctx context.Context, st *sandbox.Stage, wf store
 			Role:       r.name,
 			Model:      modelFor(r.name),
 			RolePrompt: r.promptFn(r.contract, tier, wf.PRTitle, diffText) + refineSuffix,
-			Message:    "Audit PR #" + fmt.Sprintf("%d", wf.PRNumber) + " at " + wf.PRHeadSHA + " for correctness, safety, and non-bugfix changes.",
+			Message:    fmt.Sprintf("请使用只读工具 read/grep/find/ls 查阅 /work 中 PR #%d（提交 %s）的完整改动与调用方，按系统契约仅输出一个纯中文 JSON 审计结果块。", wf.PRNumber, wf.PRHeadSHA),
 			Stage:      st,
 			Sandbox:    o.Sandbox,
-			Timeout:    5 * time.Minute,
+			Timeout:    8 * time.Minute,
 		}
 		resp, err := runner.RunRole(ctx, req)
 		if ctx.Err() != nil {
@@ -382,53 +424,410 @@ func (o *Orchestrator) runRoles(ctx context.Context, st *sandbox.Stage, wf store
 			} else {
 				report.OracleVerdict = "DEGRADED"
 			}
-			reason := "empty assistant output"
+			reason := "模型返回空内容"
 			if err != nil {
 				reason = err.Error()
 			} else if !resp.Settled {
-				reason = "role stream did not reach agent_settled"
+				reason = "审计流未正常结束"
 			}
 			// Mandatory audit role failure MUST lock MustFix (blocking both pa and pw) so an
 			// unaudited PR can never slip through approval even on Tier A.
-			report.MustFix = appendUnique(report.MustFix, fmt.Sprintf("audit role %s degraded (fail-closed): %s", r.name, reason))
+			report.MustFix = appendUnique(report.MustFix, fmt.Sprintf("%s 审计异常降级（已自动拦截，需重试）：%s", roleLabelZH(r.name), reason))
 			continue
 		}
-		if r.name == "reviewer" {
-			report.ReviewerVerdict = "COMPLETED"
-		} else {
-			report.OracleVerdict = "COMPLETED"
-		}
-		mergeRoleFindings(resp.Text, report)
+		mergeRoleFindings(r.name, resp.Text, report)
 	}
 }
 
-func mergeRoleFindings(text string, report *AuditReport) {
+type roleAuditPayload struct {
+	Verdict        string   `json:"verdict"`
+	Summary        string   `json:"summary"`
+	ProposedSemver string   `json:"proposed_semver"`
+	MustFix        []string `json:"must_fix"`
+	ShouldFix      []string `json:"should_fix"`
+	NonBugfix      []string `json:"non_bugfix"`
+	ConsiderInbox  []string `json:"consider_inbox"`
+	DetailsMD      string   `json:"details_md"`
+}
+
+func roleLabelZH(role string) string {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "reviewer":
+		return "审查员"
+	case "oracle":
+		return "红队谋士"
+	default:
+		return role
+	}
+}
+
+func containsRawToolMarkup(text string) bool {
+	// Only exact raw tool-leak markers; discussing the DSML abbreviation in prose is fine.
+	for _, marker := range []string{"｜DSML｜", "|DSML|", "<｜DSML｜", "<|DSML|", "<tool_call>", "<invoke name="} {
+		if strings.Contains(text, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasValidRoleFields(p roleAuditPayload) bool {
+	return strings.TrimSpace(p.Verdict) != ""
+}
+
+// decodeStrictRoleJSON strictly decodes exactly one top-level JSON object with no trailing
+// non-whitespace tokens, so a quoted nested example can never be re-decoded as the answer.
+// Duplicate keys at any nesting level (compared case-insensitively, so "must_fix" and
+// "MUST_FIX" collide) also fail closed: Go's decoder silently keeps the last value, which
+// would let a forged second key overwrite the first one's blocking findings.
+func decodeStrictRoleJSON(s string) (roleAuditPayload, bool) {
+	dec := json.NewDecoder(strings.NewReader(s))
+	var p roleAuditPayload
+	if err := dec.Decode(&p); err != nil {
+		return roleAuditPayload{}, false
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return roleAuditPayload{}, false
+	}
+	if hasDuplicateJSONKeys(s) {
+		return roleAuditPayload{}, false
+	}
+	return p, true
+}
+
+// hasDuplicateJSONKeys reports whether any JSON object inside s repeats a key, compared
+// case-insensitively so "must_fix" and "MUST_FIX" collide. Nested objects and arrays are
+// scanned recursively; a repeated key whose value is null or [] is still a duplicate.
+func hasDuplicateJSONKeys(s string) bool {
+	dec := json.NewDecoder(strings.NewReader(s))
+	return scanJSONValueForDuplicateKeys(dec)
+}
+
+// foldJSONKey normalizes each rune of s to the smallest rune in its unicode.SimpleFold
+// orbit, reproducing the equivalence classes Go's encoding/json uses to match struct
+// fields (foldName / strings.EqualFold). This makes "muſt_fix" (U+017F LATIN SMALL
+// LETTER LONG S) collide with "must_fix" exactly as encoding/json does, so a forged
+// long-s alias can no longer overwrite a blocking must_fix entry while slipping past
+// duplicate-key detection. The orbit walk is O(orbit size) per rune (orbits are tiny),
+// keeping the whole scan O(n) with no quadratic degradation.
+func foldJSONKey(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		// Mirror encoding/json foldRune: walk the SimpleFold orbit until the successor
+		// is <= the current rune, which is the orbit minimum.
+		for {
+			r2 := unicode.SimpleFold(r)
+			if r2 <= r {
+				b.WriteRune(r2)
+				break
+			}
+			r = r2
+		}
+	}
+	return b.String()
+}
+
+// scanJSONValueForDuplicateKeys consumes exactly one JSON value from dec and reports whether
+// any object level within it contains a repeated key.
+func scanJSONValueForDuplicateKeys(dec *json.Decoder) bool {
+	tok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return false
+	}
+	switch delim {
+	case '{':
+		seen := make(map[string]bool)
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return true
+			}
+			key, ok := keyTok.(string)
+			if !ok {
+				return true
+			}
+			folded := foldJSONKey(key)
+			if seen[folded] {
+				return true
+			}
+			seen[folded] = true
+			if scanJSONValueForDuplicateKeys(dec) {
+				return true
+			}
+		}
+		closeTok, err := dec.Token()
+		if err != nil {
+			return true
+		}
+		if d, ok := closeTok.(json.Delim); !ok || d != '}' {
+			return true
+		}
+		return false
+	case '[':
+		for dec.More() {
+			if scanJSONValueForDuplicateKeys(dec) {
+				return true
+			}
+		}
+		closeTok, err := dec.Token()
+		if err != nil {
+			return true
+		}
+		if d, ok := closeTok.(json.Delim); !ok || d != ']' {
+			return true
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+// extractRoleJSON extracts the unique valid roleAuditPayload from text. Multiple valid
+// fenced blocks or multiple valid top-level JSON objects are ambiguous and fail closed.
+// Every JSON-looking fence (opening language json, case-insensitive, or a block starting
+// with '{') must strict-decode with valid role fields, and when fences are present any bare
+// JSON object or verdict/must_fix payload outside the single valid fence fails closed too.
+func extractRoleJSON(text string) (roleAuditPayload, bool) {
+	// 1. Scan Markdown fenced blocks forward by line, so a triple-backtick code sample inside
+	// a JSON string never closes the fence (valid JSON must escape newlines as \n).
+	var fencedValid []roleAuditPayload
+	var outsideLines []string
+	fenceCount := 0
+	lines := strings.Split(text, "\n")
+	for i := 0; i < len(lines); i++ {
+		trimmed := strings.TrimSpace(lines[i])
+		if !strings.HasPrefix(trimmed, "```") {
+			outsideLines = append(outsideLines, lines[i])
+			continue
+		}
+		restOfLine := strings.TrimSpace(strings.TrimPrefix(trimmed, "```"))
+		langIsJSON := strings.HasPrefix(strings.ToLower(restOfLine), "json")
+		// Single-line fence: ```json {...}```
+		if strings.HasSuffix(restOfLine, "```") && strings.TrimSpace(strings.TrimSuffix(restOfLine, "```")) != "" {
+			block := strings.TrimSpace(strings.TrimSuffix(restOfLine, "```"))
+			if strings.HasPrefix(strings.ToLower(block), "json") {
+				block = strings.TrimSpace(block[4:])
+			}
+			fenceCount++
+			if langIsJSON || strings.HasPrefix(block, "{") {
+				p, ok := decodeStrictRoleJSON(block)
+				if !ok || !hasValidRoleFields(p) {
+					return roleAuditPayload{}, false
+				}
+				fencedValid = append(fencedValid, p)
+			}
+			continue
+		}
+		// Multi-line fence: collect until an exact closing ``` line; an unclosed fence fails closed.
+		var body []string
+		closed := false
+		for i++; i < len(lines); i++ {
+			if strings.TrimSpace(lines[i]) == "```" {
+				closed = true
+				break
+			}
+			body = append(body, lines[i])
+		}
+		if !closed {
+			return roleAuditPayload{}, false
+		}
+		fenceCount++
+		block := strings.TrimSpace(strings.Join(body, "\n"))
+		if strings.HasPrefix(strings.ToLower(block), "json") {
+			block = strings.TrimSpace(block[4:])
+		}
+		if langIsJSON || strings.HasPrefix(block, "{") {
+			p, ok := decodeStrictRoleJSON(block)
+			if !ok || !hasValidRoleFields(p) {
+				return roleAuditPayload{}, false
+			}
+			fencedValid = append(fencedValid, p)
+		}
+	}
+	if fenceCount > 0 {
+		if len(fencedValid) != 1 {
+			return roleAuditPayload{}, false
+		}
+		// Oracle M-R3-1: a bare JSON object or verdict/must_fix payload outside the single
+		// valid fence is an ambiguous second answer and fails closed. Normal Chinese lead-in
+		// prose (e.g. 以下是本次审计结果：) never contains a {...} JSON object or the
+		// "verdict"/"must_fix" keys, so it is unaffected.
+		outside := strings.Join(outsideLines, "\n")
+		if outsideHasJSONPayload(outside) {
+			return roleAuditPayload{}, false
+		}
+		return fencedValid[0], true
+	}
+	// 2. No fences: strictly decode exactly one top-level object spanning the first '{'
+	// and the last '}' of the whole text. Never skip past a malformed outer object to
+	// harvest an embedded APPROVE object from inside its quoted strings.
+	first := strings.IndexByte(text, '{')
+	last := strings.LastIndexByte(text, '}')
+	if first < 0 || last <= first {
+		return roleAuditPayload{}, false
+	}
+	p, ok := decodeStrictRoleJSON(text[first : last+1])
+	if !ok || !hasValidRoleFields(p) {
+		return roleAuditPayload{}, false
+	}
+	return p, true
+}
+
+// outsideHasJSONPayload reports whether text outside the single valid fence carries a bare
+// JSON object or a verdict/must_fix payload, which would make the answer ambiguous.
+func outsideHasJSONPayload(outside string) bool {
+	lower := strings.ToLower(outside)
+	if strings.Contains(lower, "\"verdict\"") || strings.Contains(lower, "\"must_fix\"") {
+		return true
+	}
+	for idx := 0; idx < len(outside); {
+		pos := strings.IndexByte(outside[idx:], '{')
+		if pos < 0 {
+			break
+		}
+		pos += idx
+		var obj map[string]any
+		if json.NewDecoder(strings.NewReader(outside[pos:])).Decode(&obj) == nil {
+			return true
+		}
+		idx = pos + 1
+	}
+	return false
+}
+
+func mergeRoleFindings(role, text string, report *AuditReport) {
 	text = strings.TrimSpace(text)
+	label := roleLabelZH(role)
+	markDegraded := func(reason string) {
+		if role == "reviewer" {
+			report.ReviewerVerdict = "DEGRADED"
+		} else {
+			report.OracleVerdict = "DEGRADED"
+		}
+		report.MustFix = appendUnique(report.MustFix, fmt.Sprintf("%s 审计未产出有效结论（已自动拦截，防误放行）：%s", label, reason))
+	}
 	if text == "" {
-		report.ConsiderInbox = appendUnique(report.ConsiderInbox, "role returned empty findings payload (fail-closed)")
+		markDegraded("返回为空")
 		return
 	}
-	// Prefer a fenced or inline JSON object carrying structured findings.
-	start := strings.Index(text, "{")
-	end := strings.LastIndex(text, "}")
-	if start >= 0 && end > start {
-		var parsed struct {
-			Verdict       string   `json:"verdict"`
-			MustFix       []string `json:"must_fix"`
-			ShouldFix     []string `json:"should_fix"`
-			NonBugfix     []string `json:"non_bugfix"`
-			ConsiderInbox []string `json:"consider_inbox"`
-		}
-		if err := json.Unmarshal([]byte(text[start:end+1]), &parsed); err == nil {
-			report.MustFix = appendUnique(report.MustFix, parsed.MustFix...)
-			report.ShouldFix = appendUnique(report.ShouldFix, parsed.ShouldFix...)
-			report.NonBugfix = appendUnique(report.NonBugfix, parsed.NonBugfix...)
-			report.ConsiderInbox = appendUnique(report.ConsiderInbox, parsed.ConsiderInbox...)
-			return
+	if containsRawToolMarkup(text) {
+		markDegraded("模型输出了未执行的原始工具标签，请重试审计")
+		return
+	}
+	parsed, ok := extractRoleJSON(text)
+	if !ok {
+		markDegraded("返回内容无法解析为结构化审计结果，请点击「提修改意见」重试")
+		return
+	}
+	upperVerdict := strings.ToUpper(strings.TrimSpace(parsed.Verdict))
+	if strings.TrimSpace(parsed.Summary) != "" {
+		if role == "reviewer" {
+			report.ReviewerSummary = strings.TrimSpace(parsed.Summary)
+		} else {
+			report.OracleSummary = strings.TrimSpace(parsed.Summary)
 		}
 	}
-	// Free-form response: conservatively record as an observation, never as a pass claim.
-	report.ConsiderInbox = append(report.ConsiderInbox, truncateAudit(text, 600))
+	if strings.TrimSpace(parsed.DetailsMD) != "" {
+		if role == "reviewer" {
+			report.ReviewerDetails = strings.TrimSpace(parsed.DetailsMD)
+		} else {
+			report.OracleDetails = strings.TrimSpace(parsed.DetailsMD)
+		}
+	}
+	switch upperVerdict {
+	case "APPROVE", "OK", "ALL CLEAR":
+		// Allowed clean verdicts; any must_fix carried by the response is still merged so a
+		// self-contradictory APPROVE can never drop a blocking finding.
+		cleanMustFix := appendUnique(nil, parsed.MustFix...)
+		report.MustFix = appendUnique(report.MustFix, cleanMustFix...)
+	case "CHANGES_REQUESTED", "REJECT":
+		cleanMustFix := appendUnique(nil, parsed.MustFix...)
+		if len(cleanMustFix) == 0 {
+			msg := strings.TrimSpace(parsed.Summary)
+			if msg == "" {
+				msg = "存在需修复问题，建议修改后再合入"
+			}
+			cleanMustFix = append(cleanMustFix, label+"要求先修改："+msg)
+		}
+		report.MustFix = appendUnique(report.MustFix, cleanMustFix...)
+	default:
+		// Any verdict outside the strict whitelist (empty, PENDING, INSUFFICIENT_EVIDENCE,
+		// unknown text, etc.) fails closed; Summary stays as reference only, never clears the block.
+		markDegraded("审计结论不在允许白名单内（" + upperVerdict + "），无法确认可合并")
+		return
+	}
+	if role == "reviewer" {
+		report.ReviewerVerdict = "COMPLETED"
+	} else {
+		report.OracleVerdict = "COMPLETED"
+	}
+	if strings.TrimSpace(parsed.ProposedSemver) != "" && report.ProposedSemver == "" {
+		switch strings.ToLower(strings.TrimSpace(parsed.ProposedSemver)) {
+		case "patch", "minor", "major", "skip_release":
+			report.ProposedSemver = strings.ToLower(strings.TrimSpace(parsed.ProposedSemver))
+		}
+	}
+	report.ShouldFix = appendUnique(report.ShouldFix, parsed.ShouldFix...)
+	report.NonBugfix = appendUnique(report.NonBugfix, parsed.NonBugfix...)
+	report.ConsiderInbox = appendUnique(report.ConsiderInbox, parsed.ConsiderInbox...)
+}
+
+func buildExecutiveSummary(wf store.PRWorkflow, report AuditReport, ev GoGateEvidence) string {
+	// Blocking outcomes always win: never surface an optimistic model summary above a gate block.
+	if !ev.VerifyPassed || len(report.MustFix) > 0 {
+		var reasons []string
+		if !ev.VerifyPassed {
+			reasons = append(reasons, "自动化体检未通过")
+		}
+		if len(report.MustFix) > 0 {
+			reasons = append(reasons, fmt.Sprintf("发现 %d 项必须先修的问题", len(report.MustFix)))
+		}
+		summary := fmt.Sprintf("PR #%d 已被自动拦截：%s，当前不可直接合入。", wf.PRNumber, strings.Join(reasons, "、"))
+		if len(report.MustFix) > 0 {
+			if first := strings.TrimSpace(report.MustFix[0]); first != "" {
+				summary += "核心阻断原因：" + truncateRunesForJev(first) + "。"
+			}
+		}
+		summary += "请负责人点击「提修改意见」要求先修复，或点击「拒绝」；修复完成后再重新复审。"
+		return summary
+	}
+	var parts []string
+	if strings.TrimSpace(report.ReviewerSummary) != "" {
+		parts = append(parts, report.ReviewerSummary)
+	}
+	if strings.TrimSpace(report.OracleSummary) != "" && report.OracleSummary != report.ReviewerSummary {
+		parts = append(parts, "红队复核："+report.OracleSummary)
+	}
+	if len(parts) > 0 {
+		return strings.Join(parts, "\n")
+	}
+	// Deterministic Chinese fallback when a mock or degraded run produced no LLM summary.
+	if len(report.NonBugfix) > 0 {
+		return fmt.Sprintf("PR #%d 自动化测试已通过，但包含 %d 项非修故障改动（新功能或界面变化），请确认下方清单后再决定是否点「接受上述改动并上线」。", wf.PRNumber, len(report.NonBugfix))
+	}
+	return fmt.Sprintf("PR #%d 自动化测试与审查均已通过，无阻断问题，可直接点击「批准合并、发版并部署」。", wf.PRNumber)
+}
+
+func normalizeProposedSemver(modelSemver, existingSemver string, hasNonBugfix bool, tier string) string {
+	for _, cand := range []string{existingSemver, modelSemver} {
+		switch strings.ToLower(strings.TrimSpace(cand)) {
+		case "patch", "minor", "major", "skip_release":
+			return strings.ToLower(strings.TrimSpace(cand))
+		}
+	}
+	if tier == "A" && !hasNonBugfix {
+		return "skip_release"
+	}
+	if hasNonBugfix {
+		return "minor"
+	}
+	return "patch"
 }
 
 func appendUnique(dst []string, items ...string) []string {
@@ -469,13 +868,33 @@ func (o *Orchestrator) resolveUpstream() (baseURL, apiKey string) {
 	return baseURL, apiKey
 }
 
+func buildRoleNarrative(summary, details string, findings []string) string {
+	var parts []string
+	if s := strings.TrimSpace(summary); s != "" {
+		parts = append(parts, s)
+	}
+	if d := strings.TrimSpace(details); d != "" {
+		parts = append(parts, d)
+	}
+	for _, f := range findings {
+		if f = strings.TrimSpace(f); f != "" {
+			parts = append(parts, "- "+f)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
 func (o *Orchestrator) runJevChecks(ctx context.Context, report *AuditReport, diffText string, ev GoGateEvidence) {
 	client := o.JevClient
 	if client == nil {
 		upBase, upKey := o.resolveUpstream()
 		client = jev.NewClient(upBase, upKey)
 	}
-	payload := truncateAudit(diffText+"\n[GO_GATE] "+ev.Summary+"\n[FINDINGS] "+strings.Join(report.MustFix, "; "), 12000)
+	reviewerNarrative := buildRoleNarrative(report.ReviewerSummary, report.ReviewerDetails, report.MustFix)
+	if strings.TrimSpace(reviewerNarrative) == "" {
+		reviewerNarrative = strings.TrimSpace(report.Summary) + "\n" + strings.TrimSpace(ev.Summary) + "\n" + truncateAudit(diffText, 4000)
+	}
+	payload := truncateAudit(reviewerNarrative, 12000)
 	followups := strings.Join(append(append([]string{}, report.MustFix...), report.ShouldFix...), "\n")
 	checks := []jev.Result{
 		client.ReturnTriage(ctx, jev.TriageInput{Payload: payload}),
@@ -484,37 +903,134 @@ func (o *Orchestrator) runJevChecks(ctx context.Context, report *AuditReport, di
 	}
 	if report.ReviewerVerdict == "COMPLETED" && report.OracleVerdict == "COMPLETED" {
 		checks = append(checks, client.Disagreement(ctx, jev.DisagreementInput{
-			ReportA: report.ReviewerVerdict + " " + strings.Join(report.MustFix, "; "),
-			ReportB: report.OracleVerdict + " " + strings.Join(report.ShouldFix, "; "),
+			ReportA: truncateRunesForJev(buildRoleNarrative(report.ReviewerSummary, report.ReviewerDetails, append(append([]string{}, report.MustFix...), report.NonBugfix...))),
+			ReportB: truncateRunesForJev(buildRoleNarrative(report.OracleSummary, report.OracleDetails, append(append([]string{}, report.ShouldFix...), report.ConsiderInbox...))),
 		}))
 	}
 	report.JevChecks = checks
-	for _, ch := range checks {
-		if ch.Degraded {
-			report.ConsiderInbox = append(report.ConsiderInbox, "jev_check "+ch.Task+" degraded (advisory only): "+ch.DegradeReason)
-		}
+}
+
+func truncateRunesForJev(s string) string {
+	r := []rune(strings.TrimSpace(s))
+	if len(r) <= jev.MaxPayloadRunes {
+		return string(r)
+	}
+	return string(r[:jev.MaxPayloadRunes])
+}
+
+func auditTierZH(tier string) string {
+	switch strings.ToUpper(strings.TrimSpace(tier)) {
+	case "A":
+		return "低风险"
+	case "B":
+		return "中风险"
+	case "C":
+		return "高风险"
+	default:
+		return tier
+	}
+}
+
+func jevVerdictZH(verdict jev.Verdict) string {
+	upper := strings.ToUpper(strings.TrimSpace(string(verdict)))
+	switch upper {
+	case "NORMAL_DELIVERY":
+		return "正常"
+	case "ANOMALY":
+		return "异常"
+	case "UNCERTAIN":
+		return "不确定"
+	default:
+		return string(verdict)
+	}
+}
+
+func auditSemverZH(semver string) string {
+	switch strings.ToLower(strings.TrimSpace(semver)) {
+	case "patch":
+		return "补丁版"
+	case "minor":
+		return "小版本"
+	case "major":
+		return "大版本"
+	case "skip_release":
+		return "仅合入不发版"
+	default:
+		return semver
 	}
 }
 
 func renderAuditMarkdown(in markdownInput) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "# PR Audit Report (Tier %s)\n\n", in.Report.Tier)
-	fmt.Fprintf(&b, "## Deterministic Go Gate\n- verify_passed: `%t`\n- exit_code: `%d`\n- verify_cmd: `%s`\n- summary: %s\n\n",
-		in.Evidence.VerifyPassed, in.Evidence.ExitCode, in.Evidence.VerifyCmd, in.Evidence.Summary)
+	fmt.Fprintf(&b, "# PR #%d 审计报告（%s）\n\n", in.Workflow.PRNumber, auditTierZH(in.Report.Tier))
+	if strings.TrimSpace(in.Workflow.PRTitle) != "" {
+		fmt.Fprintf(&b, "- **标题**：%s\n", strings.TrimSpace(in.Workflow.PRTitle))
+	}
+	if strings.TrimSpace(in.Workflow.PRAuthor) != "" {
+		ext := ""
+		if in.Workflow.IsExternal {
+			ext = "（外部贡献者）"
+		}
+		fmt.Fprintf(&b, "- **提交者**：%s%s\n", strings.TrimSpace(in.Workflow.PRAuthor), ext)
+	}
+	if strings.TrimSpace(in.Report.ProposedSemver) != "" {
+		fmt.Fprintf(&b, "- **推荐发版档位**：`%s`\n", auditSemverZH(in.Report.ProposedSemver))
+	}
+	b.WriteByte('\n')
+
+	if strings.TrimSpace(in.Report.Summary) != "" {
+		b.WriteString("## 一、白话总结与操作建议\n\n")
+		b.WriteString(strings.TrimSpace(in.Report.Summary) + "\n\n")
+	}
+
+	b.WriteString("## 二、自动化测试与构建\n\n")
+	statusText := "通过"
+	if !in.Evidence.VerifyPassed {
+		statusText = "未通过"
+	}
+	fmt.Fprintf(&b, "- **结论**：%s（%s）\n", statusText, in.Evidence.Summary)
+	if in.Evidence.VerifyCmd != "" {
+		fmt.Fprintf(&b, "- **校验命令**：`%s`（退出码 `%d`）\n", in.Evidence.VerifyCmd, in.Evidence.ExitCode)
+	}
+	b.WriteByte('\n')
+
 	writeSection := func(title string, items []string) {
-		b.WriteString("## " + title + "\n")
+		b.WriteString("## " + title + "\n\n")
 		if len(items) == 0 {
-			b.WriteString("- none\n")
+			b.WriteString("- 无\n\n")
+			return
 		}
 		for _, it := range items {
 			b.WriteString("- " + it + "\n")
 		}
 		b.WriteByte('\n')
 	}
-	writeSection("Must Fix", in.Report.MustFix)
-	writeSection("Should Fix", in.Report.ShouldFix)
-	writeSection("Non-Bugfix (waiver items)", in.Report.NonBugfix)
-	writeSection("Consider Inbox", in.Report.ConsiderInbox)
+	writeSection("三、必须先修的问题（阻断合并）", in.Report.MustFix)
+	writeSection("四、非修故障改动与界面/功能影响（需人工确认）", in.Report.NonBugfix)
+	writeSection("五、建议优化项", in.Report.ShouldFix)
+	writeSection("六、后续备忘", in.Report.ConsiderInbox)
+
+	if strings.TrimSpace(in.Report.ReviewerDetails) != "" || strings.TrimSpace(in.Report.OracleDetails) != "" {
+		b.WriteString("## 七、详细审计记录\n\n")
+		if strings.TrimSpace(in.Report.ReviewerDetails) != "" {
+			b.WriteString("### 审查员分析\n\n" + strings.TrimSpace(in.Report.ReviewerDetails) + "\n\n")
+		}
+		if strings.TrimSpace(in.Report.OracleDetails) != "" {
+			b.WriteString("### 红队谋士对抗复核\n\n" + strings.TrimSpace(in.Report.OracleDetails) + "\n\n")
+		}
+	}
+
+	if len(in.Report.JevChecks) > 0 {
+		b.WriteString("## 八、辅助质检记录（jev）\n\n")
+		for _, ch := range in.Report.JevChecks {
+			if ch.Degraded {
+				fmt.Fprintf(&b, "- `%s`：降级跳过（%s）\n", ch.Task, ch.DegradeReason)
+			} else {
+				fmt.Fprintf(&b, "- `%s`：%s（概率 `%.2f`）\n", ch.Task, jevVerdictZH(ch.Verdict), ch.Probability)
+			}
+		}
+		b.WriteByte('\n')
+	}
 	return b.String()
 }
 

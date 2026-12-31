@@ -47,6 +47,11 @@ type Supervisor struct {
 	cancels     map[string]context.CancelFunc
 	recoverOnce sync.Once
 
+	// prCardLockMu guards lazy creation of prCardLocks; each PR workflow gets its own mutex
+	// so sendCurrentPRCard calls for the same workflow are strictly serialized.
+	prCardLockMu sync.Mutex
+	prCardLocks  map[string]*sync.Mutex
+
 	reviewersMu sync.Mutex
 	reviewers   map[string]agent.Reviewer
 

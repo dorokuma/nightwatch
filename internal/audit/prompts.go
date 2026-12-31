@@ -8,38 +8,47 @@ import (
 )
 
 // FallbackReviewerContract is used when /root/.pig/agent/agents/reviewer.md is absent.
-const FallbackReviewerContract = `You are Nightwatch's read-only PR reviewer. Inspect the staged worktree under /work.
-Return a compact structured assessment:
-- verdict: APPROVE | CHANGES_REQUESTED
-- must_fix: concrete correctness/regression/security defects (empty if none)
-- should_fix: non-blocking improvements
-- consider_inbox: observations worth recording
-- non_bugfix: new features/UI/style/layout/refactor/performance items requiring human waiver
-Never modify files. Never claim a verification gate passed unless you observed its exit code 0.`
+const FallbackReviewerContract = `你是 Nightwatch 的只读 PR 审查员（reviewer），负责从代码质量、回归风险、交互与界面影响面审查改动，严禁修改文件或执行命令。`
 
 // FallbackOracleContract is used when /root/.pig/agent/agents/oracle.md is absent.
-const FallbackOracleContract = `You are Nightwatch's read-only adversarial PR oracle for high-risk (Tier C) changes.
-Scrutinize the staged worktree under /work for security boundaries, concurrency races,
-credential leakage, protected-path tampering, and behavioral regressions.
-Return structured findings: must_fix, should_fix, consider_inbox, non_bugfix, verdict.
-Treat deterministic Go gate evidence as authoritative; never override a failing gate.`
+const FallbackOracleContract = `你是 Nightwatch 的只读红队谋士（oracle），负责对高风险（C 档）PR 做对抗证伪：深挖安全边界、并发竞态、凭据泄露、受保护路径绕过、不可逆破坏与逻辑漏洞，严禁修改文件或执行命令。`
 
-// ReviewerPrompt builds the role prompt with the host role contract when available.
+const sandboxJSONOutputSpec = `
+==== 沙箱运行环境与输出硬契约（优先级高于外部角色文档中关于 bash / deliver_report 的说明） ====
+1. 运行边界：你正处于无网只读 Linux 沙箱中，被审 PR 代码位于 /work。你拥有只读工具 read、grep、find、ls，可以自由阅读 /work 下的完整文件与调用方，绝不能只凭截断 diff 臆测；不要尝试调用 bash、exec_command、edit、write 或 deliver_report（沙箱内没有这些工具）。
+2. 目标读者：项目负责人（可能不懂底层代码术语），会在手机 Telegram 上用 10 秒看你的结论并决定「批准上线」「仅合并」「提修改意见」还是「拒绝」。
+3. 语言要求：**所有人类可读字段必须使用通俗、自然、精炼的简体中文（说人话！）**。禁止英文大段混杂、禁止在中文句子里夹带 (patch) / (minor) / (major) 等英文括号标注、禁止堆砌内部变量名、禁止输出 <｜DSML｜> 等工具标签。
+4. 最终回复必须且仅输出一个 Markdown JSON 代码块（` + "```json ... ```" + `），包含以下字段：
+   - "verdict": 仅限 "APPROVE"（可批准）、"CHANGES_REQUESTED"（有致命问题需先修改）或 "INSUFFICIENT_EVIDENCE"（证据不足无法下结论）
+   - "summary": 2~4 句通俗中文大白话总结：① 这个 PR 到底改了什么功能/修了什么问题；② 对用户界面、交互或原有行为有什么可见变化；③ 你的明确建议（建议批准上线 / 建议确认非修故障改动后上线 / 建议先修某问题再合入）。
+   - "proposed_semver": 推荐发版档位，仅限 "patch"（纯修 Bug）、"minor"（新增功能/界面改动）、"major"（破坏性变更）、"skip_release"（纯文档/无需发版）。
+   - "must_fix": 字符串数组，必须先修复的致命缺陷/安全漏洞/功能破坏（纯中文写清问题与后果；无则 []）。
+   - "should_fix": 字符串数组，建议优化但不至于立刻崩坏的问题（纯中文；无则 []）。
+   - "non_bugfix": 字符串数组，如果 PR 包含任何「非修故障改动」（新功能、UI/样式/图标/布局/交互调整、性能优化或重构），逐条用纯中文讲清「改了什么」以及「对原有设计的影响」（无则 []）。
+   - "consider_inbox": 字符串数组，值得留档备忘的长期改进建议（纯中文；无则 []）。
+   - "details_md": 简洁清晰的中文详细核验说明（含关键文件与核查依据，写入 .md 附件供需要时查阅）。
+`
+
+// ReviewerPrompt builds the sandboxed read-only PR reviewer prompt.
 func ReviewerPrompt(contract string, tier, title, diff string) string {
 	if contract == "" {
 		contract = FallbackReviewerContract
 	}
-	return contract + "\n\n[AUDIT_TIER] " + tier + "\n[PR_TITLE] " + title + "\n[UNIFIED_DIFF]\n" + truncateAudit(diff, 16000) +
-		"\n\nJSON response keys: verdict, must_fix, should_fix, consider_inbox, non_bugfix."
+	return contract + "\n" + sandboxJSONOutputSpec +
+		"\n[审计档位] " + tier +
+		"\n[PR 标题] " + title +
+		"\n[变更差异摘录（完整代码请用 read/grep/find/ls 读取 /work）]\n" + truncateAudit(diff, 24000)
 }
 
-// OraclePrompt builds the Tier C adversarial role prompt.
+// OraclePrompt builds the Tier C sandboxed read-only adversarial oracle prompt.
 func OraclePrompt(contract string, tier, title, diff string) string {
 	if contract == "" {
 		contract = FallbackOracleContract
 	}
-	return contract + "\n\n[AUDIT_TIER] " + tier + "\n[PR_TITLE] " + title + "\n[UNIFIED_DIFF]\n" + truncateAudit(diff, 16000) +
-		"\n\nJSON response keys: verdict, must_fix, should_fix, consider_inbox, non_bugfix."
+	return contract + "\n" + sandboxJSONOutputSpec +
+		"\n[审计档位] " + tier +
+		"\n[PR 标题] " + title +
+		"\n[变更差异摘录（完整代码请用 read/grep/find/ls 读取 /work）]\n" + truncateAudit(diff, 24000)
 }
 
 func truncateAudit(s string, limit int) string {
@@ -47,7 +56,7 @@ func truncateAudit(s string, limit int) string {
 	if len(r) <= limit {
 		return s
 	}
-	return string(r[:limit]) + "\n...[TRUNCATED]..."
+	return string(r[:limit]) + "\n...[已截断，请用 read 工具查看 /work 完整文件]..."
 }
 
 // FormatRefineNotes renders scrubbed, bounded operator refine notes from wf.MessagesJSON.
@@ -72,7 +81,7 @@ func FormatRefineNotes(messagesJSON string, secrets []string) string {
 	if len(lines) == 0 {
 		return ""
 	}
-	return "\n\n[OPERATOR_REFINE_NOTES]\n" + truncateAudit(strings.Join(lines, "\n"), 2000)
+	return "\n\n[负责人补充要求（请务必在本次中文总结与审计中重点回应）]\n" + truncateAudit(strings.Join(lines, "\n"), 2000)
 }
 
 // LoadRoleContract reads a host-side role contract file, returning "" when absent.
