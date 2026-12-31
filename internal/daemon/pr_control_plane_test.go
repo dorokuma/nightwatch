@@ -153,7 +153,7 @@ func TestPRControlPlane_EndToEndTopicCardCASAndNaturalLanguage(t *testing.T) {
 	wf, _ = st.GetPRWorkflowByID(wf.WorkflowID)
 	// 2. Natural-language approval MUST ONLY emit prefilled pw confirmation button; state unchanged.
 	res, err := sup.PRTextFromTelegram(ctx, "-100", 4242, 7, "telegram:7", "批准并发布这个 PR", 0)
-	if err != nil || !strings.Contains(res, "Confirm") {
+	if err != nil || !strings.Contains(res, "请确认") {
 		t.Fatalf("approval intent should yield confirmation prompt, got %q err=%v", res, err)
 	}
 	afterText, _ := st.GetPRWorkflowByID(wf.WorkflowID)
@@ -242,7 +242,43 @@ type prTGRecorder struct {
 	mu               sync.Mutex
 	calls            []string
 	payload          []map[string]any
+	rawBody          []string
 	setSendErrorMode func(enabled bool)
+	onSendDocument   func(payload map[string]any, callIndex int) (string, bool)
+	onSendMessage    func(payload map[string]any, callIndex int) (string, bool)
+	// onEditMessage pauses an editMessageText request BEFORE it is recorded, modeling an
+	// in-flight request that only lands at Telegram once the barrier is released.
+	onEditMessage func(payload map[string]any, callIndex int)
+}
+
+// Hook setters take the recorder mutex so test goroutines and the HTTP handler never race
+// on the hook fields under -race.
+func (r *prTGRecorder) setOnSendDocument(hook func(payload map[string]any, callIndex int) (string, bool)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.onSendDocument = hook
+}
+
+func (r *prTGRecorder) setOnSendMessage(hook func(payload map[string]any, callIndex int) (string, bool)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.onSendMessage = hook
+}
+
+func (r *prTGRecorder) setOnEditMessage(hook func(payload map[string]any, callIndex int)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.onEditMessage = hook
+}
+
+func (r *prTGRecorder) messageCallIndex(method string) int {
+	n := 0
+	for _, c := range r.calls {
+		if c == method {
+			n++
+		}
+	}
+	return n
 }
 
 func (r *prTGRecorder) reset() {
@@ -250,12 +286,28 @@ func (r *prTGRecorder) reset() {
 	defer r.mu.Unlock()
 	r.calls = nil
 	r.payload = nil
+	r.rawBody = nil
 }
 
 func (r *prTGRecorder) snapshot() ([]string, []map[string]any) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]string{}, r.calls...), append([]map[string]any{}, r.payload...)
+}
+
+func (r *prTGRecorder) snapshotDocTexts() ([]string, []string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var methods, texts []string
+	for i, m := range r.calls {
+		if m != "sendDocument" {
+			continue
+		}
+		methods = append(methods, m)
+		text := r.rawBody[i]
+		texts = append(texts, text)
+	}
+	return methods, texts
 }
 
 func newPRRecordedSupervisorWithConfig(t *testing.T) (*daemon.Supervisor, *store.Store, *prTGRecorder, config.Config) {
@@ -270,10 +322,51 @@ func newPRRecordedSupervisorWithConfig(t *testing.T) (*daemon.Supervisor, *store
 		body, _ := io.ReadAll(r.Body)
 		var payload map[string]any
 		_ = json.Unmarshal(body, &payload)
+		// The edit hook pauses an editMessageText request BEFORE it is recorded, modeling a
+		// request that only lands at Telegram after the barrier is released.
+		if method == "editMessageText" {
+			rec.mu.Lock()
+			editHook := rec.onEditMessage
+			editIndex := 1
+			for _, c := range rec.calls {
+				if c == "editMessageText" {
+					editIndex++
+				}
+			}
+			rec.mu.Unlock()
+			if editHook != nil {
+				editHook(payload, editIndex)
+			}
+		}
 		rec.mu.Lock()
 		rec.calls = append(rec.calls, method)
 		rec.payload = append(rec.payload, payload)
+		rec.rawBody = append(rec.rawBody, string(body))
+		docIndex := 0
+		msgIndex := 0
+		for _, c := range rec.calls {
+			if c == "sendDocument" {
+				docIndex++
+			}
+			if c == "sendMessage" {
+				msgIndex++
+			}
+		}
+		hook := rec.onSendDocument
+		msgHook := rec.onSendMessage
 		rec.mu.Unlock()
+		if method == "sendDocument" && hook != nil {
+			if content, ok := hook(payload, docIndex); ok {
+				_, _ = w.Write([]byte(content))
+				return
+			}
+		}
+		if method == "sendMessage" && msgHook != nil {
+			if content, ok := msgHook(payload, msgIndex); ok {
+				_, _ = w.Write([]byte(content))
+				return
+			}
+		}
 		if method == "sendMessage" && sendErrorMode.Load() {
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = w.Write([]byte(`{"ok":false,"description":"Internal Server Error"}`))
@@ -457,20 +550,20 @@ func TestPRControlPlane_MustFixRefinePreservesAuditReportAndGatedText(t *testing
 	wf, _ = st.GetPRWorkflowByID(wf.WorkflowID)
 
 	// /approve with explicit rev still refuses when MustFix / protected path / waivers exist.
-	if res, err := sup.PRTextFromTelegram(ctx, "-100", 4242, 7, "telegram:7", "/approve "+itoaTest(wf.Rev), 0); err != nil || !strings.Contains(res, "button") {
+	if res, err := sup.PRTextFromTelegram(ctx, "-100", 4242, 7, "telegram:7", "/approve "+itoaTest(wf.Rev), 0); err != nil || !strings.Contains(res, "按钮") {
 		t.Fatalf("/approve must be refused by gate findings, got %q err=%v", res, err)
 	}
 	// Missing / non-integer /approve rev rejected with usage hint.
 	for _, cmd := range []string{"/approve", "/approve abc"} {
 		res, err := sup.PRTextFromTelegram(ctx, "-100", 4242, 7, "telegram:7", cmd, 0)
-		if err != nil || res != "Usage: /approve <rev>" {
+		if err != nil || res != "用法：/approve <rev>" {
 			t.Fatalf("%q must return usage hint, got %q err=%v", cmd, res, err)
 		}
 	}
 	// Natural-language approval with MustFix/protected path must NOT emit a confirm-approve button.
 	rec.reset()
 	res, err := sup.PRTextFromTelegram(ctx, "-100", 4242, 7, "telegram:7", "批准并发布这个 PR", 0)
-	if err != nil || !strings.Contains(res, "blocked") {
+	if err != nil || !strings.Contains(res, "⛔") {
 		t.Fatalf("approval intent with MustFix/protected path must be refused, got %q err=%v", res, err)
 	}
 	methods, _ := rec.snapshot()
@@ -480,7 +573,7 @@ func TestPRControlPlane_MustFixRefinePreservesAuditReportAndGatedText(t *testing
 	// Natural-language reject only emits a 1-tap confirmation button, NEVER REJECTED.
 	rec.reset()
 	res, err = sup.PRTextFromTelegram(ctx, "-100", 4242, 7, "telegram:7", "拒绝这个 PR", 0)
-	if err != nil || !strings.Contains(res, "Confirm") {
+	if err != nil || !strings.Contains(res, "请确认") {
 		t.Fatalf("natural-language reject must emit confirmation, got %q err=%v", res, err)
 	}
 	methods, payloads := rec.snapshot()
@@ -520,7 +613,7 @@ func TestPRControlPlane_MustFixRefinePreservesAuditReportAndGatedText(t *testing
 	if err != nil {
 		t.Fatalf("feedback refine failed: %v", err)
 	}
-	if !strings.Contains(res, "Refinement guidance recorded") {
+	if !strings.Contains(res, "已记录") {
 		t.Fatalf("unexpected feedback refine response: %q", res)
 	}
 	// Feedback was recorded immediately: the consumed prompt must not be replaced by a stale-rev one.
@@ -715,11 +808,11 @@ func TestPRControlPlane_FailClosedAuditAndGoGateEvidenceBlocksAllApprovals(t *te
 		goGate    string
 		wantBlock string
 	}{
-		{"malformed audit report", `{"must_fix":"string-not-array"}`, "", "unparseable"},
-		{"invalid audit JSON", `{not-json`, "", "unparseable"},
-		{"go gate protected path", `{"go_evidence_summary":"PASS"}`, `{"protected_paths_hit":["Makefile"],"verify_passed":true}`, "protected"},
-		{"go gate verify_passed false", `{"go_evidence_summary":"PASS"}`, `{"verify_passed":false,"summary":"make check FAIL"}`, "must-fix"},
-		{"go gate evidence malformed", `{"go_evidence_summary":"PASS"}`, `{"verify_passed":"yes"}`, "unparseable"},
+		{"malformed audit report", `{"must_fix":"string-not-array"}`, "", "无法解析"},
+		{"invalid audit JSON", `{not-json`, "", "无法解析"},
+		{"go gate protected path", `{"go_evidence_summary":"PASS"}`, `{"protected_paths_hit":["Makefile"],"verify_passed":true}`, "受保护"},
+		{"go gate verify_passed false", `{"go_evidence_summary":"PASS"}`, `{"verify_passed":false,"summary":"make check FAIL"}`, "自动化体检未通过"},
+		{"go gate evidence malformed", `{"go_evidence_summary":"PASS"}`, `{"verify_passed":"yes"}`, "无法解析"},
 	}
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -739,8 +832,18 @@ func TestPRControlPlane_FailClosedAuditAndGoGateEvidenceBlocksAllApprovals(t *te
 			}
 			cur, _ := st.GetPRWorkflowByID(wf.WorkflowID)
 			for _, action := range []string{"pa", "pw", "pm"} {
-				if _, err := sup.PRDecisionFromTelegram(ctx, action, cur.WorkflowID, cur.Rev, "telegram:7"); err == nil {
-					t.Fatalf("%s must be blocked by %s for action %s", tc.name, tc.wantBlock, action)
+				_, err := sup.PRDecisionFromTelegram(ctx, action, cur.WorkflowID, cur.Rev, "telegram:7")
+				if err == nil {
+					t.Fatalf("%s must be blocked for action %s", tc.name, action)
+				}
+				if tc.wantBlock == "自动化体检未通过" {
+					if !strings.Contains(err.Error(), "必须先修") {
+						t.Fatalf("%s must be blocked by MustFix for action %s, got err=%v", tc.name, action, err)
+					}
+					continue
+				}
+				if !strings.Contains(err.Error(), tc.wantBlock) && !errors.Is(err, store.ErrPRWorkflowProtectedPathLocked) {
+					t.Fatalf("%s must be blocked by %s for action %s, got err=%v", tc.name, tc.wantBlock, action, err)
 				}
 			}
 			still, _ := st.GetPRWorkflowByID(cur.WorkflowID)
@@ -757,7 +860,7 @@ func TestPRControlPlane_MustFixBlocksPBAndAskIsStrictlyReadOnly(t *testing.T) {
 	wf, _, err := st.UpsertPRWorkflow(store.PRWorkflow{
 		WorkflowID: "prw-ask11111111111", RepoID: "repo-1", PRNumber: 88,
 		PRHeadSHA: "sha-ask", State: store.PRStateAwaitingTGDecision,
-		ProposedSemver: "1.0.0", TGThreadID: 4242, TGChatID: -100,
+		GateTier: "C", ProposedSemver: "1.0.0", TGThreadID: 4242, TGChatID: -100,
 	}, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -770,11 +873,12 @@ func TestPRControlPlane_MustFixBlocksPBAndAskIsStrictlyReadOnly(t *testing.T) {
 	wf, _ = st.GetPRWorkflowByID(wf.WorkflowID)
 	// Question containing "major" must be ASK, never BUMP:major.
 	res, err := sup.PRTextFromTelegram(ctx, "-100", 4242, 7, "telegram:7", "is this a major problem?", 0)
-	if err != nil || !strings.Contains(res, "PR #88") || !strings.Contains(res, "AWAITING_TG_DECISION") {
-		t.Fatalf("question must return read-only status summary, got %q err=%v", res, err)
+	if err != nil || !strings.Contains(res, "PR #88") || !strings.Contains(res, "待你拍板") ||
+		!strings.Contains(res, "风险档位 <code>高风险</code>") {
+		t.Fatalf("question must return read-only status summary with Chinese tier, got %q err=%v", res, err)
 	}
 	// /bump and pb callback must both refuse under MustFix.
-	if res, err := sup.PRTextFromTelegram(ctx, "-100", 4242, 7, "telegram:7", "/bump major", 0); err != nil || !strings.Contains(res, "block") {
+	if res, err := sup.PRTextFromTelegram(ctx, "-100", 4242, 7, "telegram:7", "/bump major", 0); err != nil || !strings.Contains(res, "不能修改发版档位") {
 		t.Fatalf("/bump under MustFix must be refused, got %q err=%v", res, err)
 	}
 	if _, err := sup.PRDecisionFromTelegram(ctx, "pb", wf.WorkflowID, wf.Rev, "telegram:7"); err == nil {
@@ -826,7 +930,7 @@ func TestPRControlPlane_SlashCommandsBypassPendingPromptsAndReplyBoundPrompts(t 
 
 	// /reject with an active thread-scoped prompt must execute px, not be consumed as refine feedback.
 	res, err := sup.PRTextFromTelegram(ctx, "-100", 4242, 7, "telegram:7", "/reject", 0)
-	if err != nil || !strings.Contains(res, "Rejected PR #77") {
+	if err != nil || !strings.Contains(res, "已拒绝 PR #77") {
 		t.Fatalf("/reject under active prompt must execute rejection, got %q err=%v", res, err)
 	}
 	if n := pendingPromptCount(t, cfg.DBPath(), wf.WorkflowID); n != 0 {
@@ -856,7 +960,7 @@ func TestPRControlPlane_SlashCommandsBypassPendingPromptsAndReplyBoundPrompts(t 
 		t.Fatal(err)
 	}
 	res, err = sup.PRTextFromTelegram(ctx, "-100", 4343, 7, "telegram:7", "/bump minor", 0)
-	if err != nil || !strings.Contains(res, "Bumped to <code>minor</code>") {
+	if err != nil || !strings.Contains(res, "拟发版本已切换为 小版本") {
 		t.Fatalf("/bump minor under active prompt must execute bump, got %q err=%v", res, err)
 	}
 	if n := pendingPromptCount(t, cfg.DBPath(), wf2.WorkflowID); n != 1 {
@@ -889,7 +993,7 @@ func TestPRControlPlane_SlashCommandsBypassPendingPromptsAndReplyBoundPrompts(t 
 	}
 	rec.reset()
 	res, err = sup.PRTextFromTelegram(ctx, "-100", 4444, 7, "telegram:7", "大版本", 999)
-	if err != nil || !strings.Contains(res, "Bumped to <code>major</code>") {
+	if err != nil || !strings.Contains(res, "拟发版本已切换为 大版本") {
 		t.Fatalf("reply-scoped prompt must not hijack BUMP:major, got %q err=%v", res, err)
 	}
 	if n := pendingPromptCount(t, cfg.DBPath(), wf3.WorkflowID); n != 1 {
@@ -928,7 +1032,7 @@ func TestPRControlPlane_RefineCallbackRevGuardAndInPlaceCardRefresh(t *testing.T
 		t.Fatal(err)
 	}
 	wf, _ = st.GetPRWorkflowByID(wf.WorkflowID)
-	if _, err := sup.PRDecisionFromTelegram(ctx, "pr", wf.WorkflowID, wf.Rev, "telegram:7"); err == nil || strings.Contains(err.Error(), "requires") == false {
+	if _, err := sup.PRDecisionFromTelegram(ctx, "pr", wf.WorkflowID, wf.Rev, "telegram:7"); err == nil || !strings.Contains(err.Error(), "待你拍板") {
 		t.Fatalf("pr callback in AUDITING must be rejected, got %v", err)
 	}
 	// Back to AWAITING_TG_DECISION, then normal feedback-driven refine must refresh card in place with pk only.
@@ -1027,7 +1131,7 @@ func TestPRControlPlane_RefinePromptBindsSentMessageIDForReply(t *testing.T) {
 			t.Fatalf("expected prompt_msg_id=%d for %s, got %+v", wantMsgID, label, prompts)
 		}
 		res, err := sup.PRTextFromTelegram(ctx, "-100", 4242, 7, "telegram:7", text, wantMsgID)
-		if err != nil || !strings.Contains(res, "Refinement guidance recorded") {
+		if err != nil || !strings.Contains(res, "已记录") {
 			t.Fatalf("reply %d with %q must consume refine prompt, got %q err=%v", wantMsgID, text, res, err)
 		}
 		if n := pendingPromptCount(t, cfg.DBPath(), fresh.WorkflowID); n != 0 {
@@ -1053,7 +1157,7 @@ func TestPRControlPlane_RefinePromptBindsSentMessageIDForReply(t *testing.T) {
 
 	// Reply to an unrelated message (999) must not consume the prompt.
 	res, err := sup.PRTextFromTelegram(ctx, "-100", 4242, 7, "telegram:7", "please fix the panic", 999)
-	if err != nil || strings.Contains(res, "Refinement guidance recorded") {
+	if err != nil || strings.Contains(res, "已记录") {
 		t.Fatalf("unrelated reply 999 must not consume refine prompt, got %q err=%v", res, err)
 	}
 	if n := pendingPromptCount(t, cfg.DBPath(), wf.WorkflowID); n != 1 {
@@ -1105,7 +1209,7 @@ func TestPRControlPlane_RefinePromptBindsSentMessageIDForReply(t *testing.T) {
 		t.Fatalf("send failure must create no prompt_msg_id=0 row, got %+v", allRows)
 	}
 	res, err = sup.PRTextFromTelegram(ctx, "-100", 4242, 7, "telegram:7", "please fix the timeout", firstPromptMsgID)
-	if err != nil || !strings.Contains(res, "Refinement guidance recorded") {
+	if err != nil || !strings.Contains(res, "已记录") {
 		t.Fatalf("reply %d after send failure must still record guidance, got %q err=%v", firstPromptMsgID, res, err)
 	}
 	if n := pendingPromptCount(t, cfg.DBPath(), wf.WorkflowID); n != 0 {
@@ -1145,4 +1249,549 @@ func activePendingPromptsForTarget(t *testing.T, dbPath, targetID string) []stor
 		t.Fatal(err)
 	}
 	return out
+}
+
+func TestPRControlPlane_ExecutiveSummaryAndGoEvidenceDedup(t *testing.T) {
+	sup, st, rec := newPRRecordedSupervisor(t)
+	ctx := context.Background()
+
+	summary := "这个 PR 修复了窄屏按钮错位，并补充了回归测试，建议批准上线。"
+	goSummary := "测试与构建全部通过（耗时 1.2 秒）"
+	wf, _, err := st.UpsertPRWorkflow(store.PRWorkflow{
+		RepoID: "repo-1", PRNumber: 91, PRHeadSHA: "sha-exec-91",
+		State: store.PRStateAwaitingTGDecision,
+	}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reportJSON := `{"summary":` + mustJSONString(summary) + `,"go_evidence_summary":` + mustJSONString(goSummary) + `}`
+	evidenceJSON := `{"verify_passed":true,"summary":` + mustJSONString(goSummary) + `}`
+	patch := store.PRWorkflowAuditPatch{
+		AuditReportJSON:    &reportJSON,
+		GoGateEvidenceJSON: &evidenceJSON,
+	}
+	if err := st.UpdatePRWorkflowAuditArtifacts(wf.WorkflowID, wf.FencingToken, patch, 0); err != nil {
+		t.Fatal(err)
+	}
+	decisionMsgID := int64(601)
+	if err := st.UpdatePRWorkflowTG(wf.WorkflowID, store.PRWorkflowTGUpdate{TGDecisionMsgID: &decisionMsgID}, 0); err != nil {
+		t.Fatal(err)
+	}
+	cur, err := st.GetPRWorkflowByID(wf.WorkflowID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Trigger the real card refresh path (pb callback) so the rendered HTML can be asserted.
+	if _, err := sup.PRDecisionFromTelegram(ctx, "pb", cur.WorkflowID, cur.Rev, "telegram:7"); err != nil {
+		t.Fatal(err)
+	}
+	_, payloads := rec.snapshot()
+	var cardHTML string
+	for _, p := range payloads {
+		if text, ok := p["text"].(string); ok && strings.Contains(text, "📝 <b>白话说明与建议</b>") {
+			cardHTML = text
+		}
+	}
+	if cardHTML == "" {
+		t.Fatalf("decision card with executive summary not sent, payloads=%+v", payloads)
+	}
+	if !strings.Contains(cardHTML, "📝 <b>白话说明与建议</b>\n"+summary) {
+		t.Fatalf("ExecutiveSummary from AuditReportJSON.summary not rendered: %s", cardHTML)
+	}
+	if strings.Count(cardHTML, goSummary) != 1 {
+		t.Fatalf("Go Gate summary duplicated (%d occurrences): %s", strings.Count(cardHTML, goSummary), cardHTML)
+	}
+}
+
+func mustJSONString(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
+func ptrInt64Test(v int64) *int64 { return &v }
+
+func TestPRControlPlane_RefineResetsReportDocMsgID(t *testing.T) {
+	sup, st, rec, cfg := newPRRecordedSupervisorWithConfig(t)
+	ctx := context.Background()
+
+	wf, _, err := st.UpsertPRWorkflow(store.PRWorkflow{
+		RepoID: "repo-1", PRNumber: 92, PRHeadSHA: "sha-refine-doc-92",
+		TGChatID: -100, TGThreadID: 4242,
+		State: store.PRStateAwaitingTGDecision,
+	}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldReport := `{"markdown_report":"# 旧报告\nOLD_REPORT_SENTINEL\n` + strings.Repeat("旧内容占位行\n", 30) + `"}`
+	if err := st.UpdatePRWorkflowAuditArtifacts(wf.WorkflowID, wf.FencingToken, store.PRWorkflowAuditPatch{
+		AuditReportJSON: &oldReport,
+	}, 0); err != nil {
+		t.Fatal(err)
+	}
+	oldDoc := int64(777)
+	decision := int64(888)
+	if err := st.UpdatePRWorkflowTG(wf.WorkflowID, store.PRWorkflowTGUpdate{
+		TGDecisionMsgID:  &decision,
+		TGReportDocMsgID: &oldDoc,
+	}, 0); err != nil {
+		t.Fatal(err)
+	}
+	wf, _ = st.GetPRWorkflowByID(wf.WorkflowID)
+	_, err = sup.PRDecisionFromTelegram(ctx, "pr", wf.WorkflowID, wf.Rev, "telegram:7")
+	if err != nil {
+		t.Fatalf("pr callback failed: %v", err)
+	}
+	rec.reset()
+	prompt := activePendingPromptsForTarget(t, cfg.DBPath(), wf.WorkflowID)
+	if len(prompt) != 1 {
+		t.Fatalf("expected one pending refine prompt, got %+v", prompt)
+	}
+	res, err := sup.PRTextFromTelegram(ctx, "-100", 4242, 7, "telegram:7", "请把页脚间距调小一点", prompt[0].PromptMsgID)
+	if err != nil || !strings.Contains(res, "已记录") {
+		t.Fatalf("refine feedback failed: res=%q err=%v", res, err)
+	}
+	refined, err := st.GetPRWorkflowByID(wf.WorkflowID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refined.State != store.PRStateRefining {
+		t.Fatalf("expected REFINING, got state=%s", refined.State)
+	}
+	// REFINING is not in sendCurrentPRCard's upload whitelist, so the stale doc marker may
+	// persist until the refreshed report lands and atomically resets it in the store.
+	if refined.TGReportDocMsgID != 777 {
+		t.Fatalf("REFINING must keep stale TGReportDocMsgID until the new report lands, got %d", refined.TGReportDocMsgID)
+	}
+	methods, _ := rec.snapshot()
+	if callCount(methods, "sendDocument") != 0 {
+		t.Fatalf("REFINING must upload 0 documents, got calls=%v", methods)
+	}
+	// Simulate the refreshed audit report landing and transitioning to AWAITING_TG_DECISION.
+	newReport := `{"markdown_report":"# 新报告\nNEW_REPORT_SENTINEL\n` + strings.Repeat("新内容占位行\n", 30) + `"}`
+	if err := st.UpdatePRWorkflowAuditArtifacts(refined.WorkflowID, refined.FencingToken, store.PRWorkflowAuditPatch{
+		AuditReportJSON: &newReport,
+	}, 0); err != nil {
+		t.Fatal(err)
+	}
+	// The new audit report landing must atomically reset the stale doc marker to 0.
+	if resetWf, wErr := st.GetPRWorkflowByID(refined.WorkflowID); wErr != nil || resetWf.TGReportDocMsgID != 0 {
+		t.Fatalf("new audit report must atomically reset TGReportDocMsgID to 0, got %+v err=%v", resetWf, wErr)
+	}
+	updated, err := st.TransitionPRWorkflowFenced(refined.WorkflowID, refined.FencingToken,
+		store.PRStateAwaitingTGDecision, "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.reset()
+	sup.SendCurrentPRCardForTest(context.Background(), updated.WorkflowID, updated.TGThreadID)
+	methods, docTexts := rec.snapshotDocTexts()
+	if len(methods) != 1 {
+		t.Fatalf("expected exactly 1 document upload after new report, got %v", methods)
+	}
+	docText := docTexts[0]
+	if !strings.Contains(docText, "NEW_REPORT_SENTINEL") || strings.Contains(docText, "OLD_REPORT_SENTINEL") {
+		t.Fatalf("uploaded report must contain new sentinel only, got %q", docText)
+	}
+	after, _ := st.GetPRWorkflowByID(wf.WorkflowID)
+	if after.TGReportDocMsgID != 900 {
+		t.Fatalf("expected persisted new doc msg id 900, got %d", after.TGReportDocMsgID)
+	}
+	// A byte-identical re-audit report still atomically resets the uploaded .md marker without
+	// bumping rev (the rev bump condition stays tied to a changed report/evidence).
+	if err := st.UpdatePRWorkflowAuditArtifacts(after.WorkflowID, after.FencingToken, store.PRWorkflowAuditPatch{
+		AuditReportJSON: &newReport,
+	}, 0); err != nil {
+		t.Fatal(err)
+	}
+	afterSame, _ := st.GetPRWorkflowByID(after.WorkflowID)
+	if afterSame.TGReportDocMsgID != 0 {
+		t.Fatalf("identical audit report must still atomically reset TGReportDocMsgID to 0, got %d", afterSame.TGReportDocMsgID)
+	}
+	if afterSame.Rev != after.Rev {
+		t.Fatalf("identical audit report must not bump rev, got %d (before %d)", afterSame.Rev, after.Rev)
+	}
+}
+
+// TestPRControlPlane_StoreGenerationGuardDirectly verifies the CAS guard on
+// UpdatePRWorkflowTG at the store seam, including ErrNotFound for a missing workflow.
+func TestPRControlPlane_StoreGenerationGuardDirectly(t *testing.T) {
+	_, st, _, _ := newPRRecordedSupervisorWithConfig(t)
+	wf, _, err := st.UpsertPRWorkflow(store.PRWorkflow{
+		RepoID: "repo-guard", PRNumber: 95, PRHeadSHA: "sha-guard",
+		State: store.PRStateAwaitingTGDecision,
+	}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	guard := ptrInt64Test(wf.FencingToken)
+	expRev := wf.Rev
+	if err := st.UpdatePRWorkflowTG(wf.WorkflowID, store.PRWorkflowTGUpdate{
+		TGReportDocMsgID: ptrInt64Test(111), ExpectedFencingToken: guard, ExpectedRev: &expRev,
+	}, 0); err != nil {
+		t.Fatal(err)
+	}
+	staleToken := wf.FencingToken - 1
+	if err := st.UpdatePRWorkflowTG(wf.WorkflowID, store.PRWorkflowTGUpdate{
+		TGReportDocMsgID: ptrInt64Test(999), ExpectedFencingToken: &staleToken,
+	}, 0); !errors.Is(err, store.ErrFencingTokenMismatch) {
+		t.Fatalf("expected ErrFencingTokenMismatch, got %v", err)
+	}
+	staleRev := wf.Rev + 5
+	if err := st.UpdatePRWorkflowTG(wf.WorkflowID, store.PRWorkflowTGUpdate{
+		TGReportDocMsgID: ptrInt64Test(999), ExpectedRev: &staleRev,
+	}, 0); !errors.Is(err, store.ErrRevMismatch) {
+		t.Fatalf("expected ErrRevMismatch, got %v", err)
+	}
+	// Both guards supplied: matching fencing token + stale rev must classify as ErrRevMismatch.
+	if err := st.UpdatePRWorkflowTG(wf.WorkflowID, store.PRWorkflowTGUpdate{
+		TGReportDocMsgID: ptrInt64Test(999), ExpectedFencingToken: guard, ExpectedRev: &staleRev,
+	}, 0); !errors.Is(err, store.ErrRevMismatch) {
+		t.Fatalf("expected ErrRevMismatch with matching token + stale rev, got %v", err)
+	}
+	// Both guards supplied: stale fencing token + matching rev must classify as ErrFencingTokenMismatch.
+	if err := st.UpdatePRWorkflowTG(wf.WorkflowID, store.PRWorkflowTGUpdate{
+		TGReportDocMsgID: ptrInt64Test(999), ExpectedFencingToken: &staleToken, ExpectedRev: &expRev,
+	}, 0); !errors.Is(err, store.ErrFencingTokenMismatch) {
+		t.Fatalf("expected ErrFencingTokenMismatch with stale token + matching rev, got %v", err)
+	}
+	if err := st.UpdatePRWorkflowTG("missing-workflow", store.PRWorkflowTGUpdate{
+		TGReportDocMsgID: ptrInt64Test(999), ExpectedFencingToken: guard,
+	}, 0); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing workflow, got %v", err)
+	}
+	got, _ := st.GetPRWorkflowByID(wf.WorkflowID)
+	if got.TGReportDocMsgID != 111 {
+		t.Fatalf("stale writeback must not change TGReportDocMsgID, got %d", got.TGReportDocMsgID)
+	}
+}
+
+// TestPRControlPlane_StaleDocumentWritebackCannotOverwriteNewGeneration verifies the
+// ExpectedFencingToken + ExpectedRev CAS guard on tg_report_doc_msg_id with a channel barrier:
+// generation 1's slow sendDocument is still in flight when generation 2's new report lands
+// (bumping rev and atomically resetting TGReportDocMsgID). sendCurrentPRCard is serialized per
+// workflow (Oracle S-R3-1), so generation 2 queues on the card lock behind generation 1; once
+// generation 1 returns, its stale guarded writeback is rejected and the new generation persists 900.
+func TestPRControlPlane_StaleDocumentWritebackCannotOverwriteNewGeneration(t *testing.T) {
+	sup, st, rec, _ := newPRRecordedSupervisorWithConfig(t)
+	ctx := context.Background()
+	wf, _, err := st.UpsertPRWorkflow(store.PRWorkflow{
+		RepoID: "repo-1", PRNumber: 94, PRHeadSHA: "sha-gen-94",
+		TGChatID: -100, TGThreadID: 4242,
+		State: store.PRStateAwaitingTGDecision,
+	}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldReport := `{"markdown_report":"# 旧世代报告\nOLD_GEN_SENTINEL\n` + strings.Repeat("旧内容\n", 50) + `"}`
+	if err := st.UpdatePRWorkflowAuditArtifacts(wf.WorkflowID, wf.FencingToken, store.PRWorkflowAuditPatch{
+		AuditReportJSON: &oldReport,
+	}, 0); err != nil {
+		t.Fatal(err)
+	}
+	wf, _ = st.GetPRWorkflowByID(wf.WorkflowID)
+	firstSendEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	rec.setOnSendDocument(func(payload map[string]any, callIndex int) (string, bool) {
+		if callIndex == 1 {
+			close(firstSendEntered)
+			<-releaseFirst
+			return `{"ok":true,"result":{"message_id":111}}`, true
+		}
+		return `{"ok":true,"result":{"message_id":900}}`, true
+	})
+	// Generation 1: slow sendDocument that blocks its HTTP response until released.
+	firstDone := make(chan struct{})
+	go func() {
+		defer close(firstDone)
+		sup.SendCurrentPRCardForTest(ctx, wf.WorkflowID, wf.TGThreadID)
+	}()
+	<-firstSendEntered
+	// Generation 2: new report lands (bumps rev + atomically resets TGReportDocMsgID), then
+	// queues on the per-workflow card lock behind generation 1's in-flight render.
+	newReport := `{"markdown_report":"# 新世代报告\nNEW_GEN_SENTINEL\n` + strings.Repeat("新内容\n", 50) + `"}`
+	if err := st.UpdatePRWorkflowAuditArtifacts(wf.WorkflowID, wf.FencingToken, store.PRWorkflowAuditPatch{
+		AuditReportJSON: &newReport,
+	}, 0); err != nil {
+		t.Fatal(err)
+	}
+	latest, _ := st.GetPRWorkflowByID(wf.WorkflowID)
+	secondDone := make(chan struct{})
+	go func() {
+		defer close(secondDone)
+		sup.SendCurrentPRCardForTest(ctx, latest.WorkflowID, latest.TGThreadID)
+	}()
+	// Release generation 1: its guarded writeback carries the stale rev and must be rejected.
+	close(releaseFirst)
+	<-firstDone
+	<-secondDone
+	final, _ := st.GetPRWorkflowByID(wf.WorkflowID)
+	if final.TGReportDocMsgID != 900 {
+		t.Fatalf("stale generation 1 writeback must not overwrite newer docID 900, got %d", final.TGReportDocMsgID)
+	}
+}
+
+func TestPRControlPlane_ShortForumTopicNameUsesRepoAndPRNumber(t *testing.T) {
+	var topicName string
+	tg, sup := newCustomTopicRecorder(t, func(payload map[string]any) {
+		topicName, _ = payload["name"].(string)
+	})
+	defer tg.Close()
+	sup.OnPRDiscovered(context.Background(), watcher.DiscoveredPR{
+		RepoID: "repo-1", RemoteRepo: "acme/app", PRNumber: 26,
+		PRTitle:  "an extremely long English title that must never appear in the forum topic name",
+		PRAuthor: "alice", PRAuthorAssoc: "MEMBER",
+		BaseBranch: "main", HeadBranch: "fix", HeadSHA: "sha-topic",
+	})
+	if topicName != "repo-1 PR #26" || strings.Contains(topicName, "extremely long") {
+		t.Fatalf("expected short topic name 'repo-1 PR #26', got %q", topicName)
+	}
+}
+
+// TestPRControlPlane_EmptyRepoIDTopicNameFallback verifies the minimal PR #<N> topic name
+// fallback when both RepoID and the configured repo name are empty.
+func TestPRControlPlane_EmptyRepoIDTopicNameFallback(t *testing.T) {
+	var topicName string
+	tg, sup := newCustomTopicRecorder(t, func(payload map[string]any) {
+		topicName, _ = payload["name"].(string)
+	})
+	defer tg.Close()
+	// Exercise ensurePRForumTopic directly with RepoID="" + empty repo name
+	// (the normal UpsertPRWorkflow path requires a non-empty repo_id).
+	sup.EnsurePRForumTopicForTest(context.Background(), store.PRWorkflow{
+		WorkflowID: "prw-empty-repo", RepoID: "", PRNumber: 26,
+	})
+	if topicName != "PR #26" {
+		t.Fatalf("expected minimal topic name 'PR #26' directly, got %q", topicName)
+	}
+}
+
+// editPayloads collects the payloads of editMessageText calls in arrival order.
+func editPayloads(methods []string, payloads []map[string]any) []map[string]any {
+	var out []map[string]any
+	for i, m := range methods {
+		if m == "editMessageText" {
+			out = append(out, payloads[i])
+		}
+	}
+	return out
+}
+
+// TestPRControlPlane_ConcurrentCardEditConvergesToLatestGeneration verifies Oracle S-R3-1:
+// sendCurrentPRCard is serialized per workflow and compensates when the DB generation advances
+// while an EditHTML is in flight, so Telegram never ends up stuck on a stale generation.
+func TestPRControlPlane_ConcurrentCardEditConvergesToLatestGeneration(t *testing.T) {
+	// Sub-case 1 (Oracle S-R3-1 6-step interleaving): thread A's REFINING/rev=n EditHTML pauses
+	// at an HTTP handler barrier; thread B advances the DB to AWAITING_TG_DECISION/rev=n+1 and
+	// calls sendCurrentPRCard. With per-workflow serialization B must block behind A's lock, and
+	// after release the last editMessageText received must be the latest 待你拍板 card.
+	t.Run("serialized_edit_and_latest_generation_wins", func(t *testing.T) {
+		sup, st, rec, _ := newPRRecordedSupervisorWithConfig(t)
+		ctx := context.Background()
+		wf, _, err := st.UpsertPRWorkflow(store.PRWorkflow{
+			RepoID: "repo-1", PRNumber: 99, PRHeadSHA: "sha-conc-99",
+			TGChatID: -100, TGThreadID: 4242,
+			State: store.PRStateAwaitingTGDecision,
+		}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decisionMsgID := int64(101)
+		if err := st.UpdatePRWorkflowTG(wf.WorkflowID, store.PRWorkflowTGUpdate{
+			TGDecisionMsgID: &decisionMsgID,
+		}, 0); err != nil {
+			t.Fatal(err)
+		}
+		// Thread A's generation: REFINING/rev=n with an existing decision message.
+		refining, err := st.TransitionPRWorkflowFenced(wf.WorkflowID, wf.FencingToken, store.PRStateRefining, "", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		editEntered := make(chan struct{})
+		releaseEdit := make(chan struct{})
+		var enterOnce sync.Once
+		rec.setOnEditMessage(func(payload map[string]any, callIndex int) {
+			if callIndex == 1 {
+				enterOnce.Do(func() { close(editEntered) })
+				<-releaseEdit
+			}
+		})
+		threadA := make(chan struct{})
+		go func() {
+			defer close(threadA)
+			sup.SendCurrentPRCardForTest(ctx, refining.WorkflowID, refining.TGThreadID)
+		}()
+		<-editEntered
+		// Thread B: advance DB to AWAITING_TG_DECISION/rev=n+1, then call sendCurrentPRCard.
+		latest, err := st.TransitionPRWorkflowFenced(refining.WorkflowID, refining.FencingToken, store.PRStateAwaitingTGDecision, "", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		threadB := make(chan struct{})
+		go func() {
+			defer close(threadB)
+			sup.SendCurrentPRCardForTest(ctx, latest.WorkflowID, latest.TGThreadID)
+		}()
+		bFinishedEarly := false
+		select {
+		case <-threadB:
+			bFinishedEarly = true
+		case <-time.After(200 * time.Millisecond):
+		}
+		close(releaseEdit)
+		<-threadA
+		<-threadB
+		if bFinishedEarly {
+			t.Fatal("thread B must block on the per-workflow card lock while thread A's EditHTML is in flight")
+		}
+		methods, payloads := rec.snapshot()
+		edits := editPayloads(methods, payloads)
+		if len(edits) < 2 {
+			t.Fatalf("expected at least 2 editMessageText calls, got %d (%v)", len(edits), methods)
+		}
+		if firstText, _ := edits[0]["text"].(string); !strings.Contains(firstText, "正在按意见复审") {
+			t.Fatalf("thread A must first render the stale REFINING card, got %q", firstText)
+		}
+		lastEdit := edits[len(edits)-1]
+		lastText, _ := lastEdit["text"].(string)
+		if !strings.Contains(lastText, "待你拍板") || strings.Contains(lastText, "正在按意见复审") {
+			t.Fatalf("last editMessageText must converge to the latest 待你拍板 card, got %q", lastText)
+		}
+		markup, _ := lastEdit["reply_markup"].(map[string]any)
+		acts := callbackActions(markup)
+		if len(acts) == 0 || acts[0] != "pa" {
+			t.Fatalf("latest card must carry decision buttons with pa first, got %v", acts)
+		}
+	})
+
+	// Sub-case 2 (bounded drift compensation): the DB advances while thread A's EditHTML is in
+	// flight and nobody else calls sendCurrentPRCard. Thread A alone must re-edit once to the
+	// latest generation so the visible card never stays on the stale REFINING card.
+	t.Run("in_flight_edit_drift_compensation_without_second_send", func(t *testing.T) {
+		sup, st, rec, _ := newPRRecordedSupervisorWithConfig(t)
+		ctx := context.Background()
+		wf, _, err := st.UpsertPRWorkflow(store.PRWorkflow{
+			RepoID: "repo-1", PRNumber: 100, PRHeadSHA: "sha-drift-100",
+			TGChatID: -100, TGThreadID: 4242,
+			State: store.PRStateAwaitingTGDecision,
+		}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decisionMsgID := int64(101)
+		if err := st.UpdatePRWorkflowTG(wf.WorkflowID, store.PRWorkflowTGUpdate{
+			TGDecisionMsgID: &decisionMsgID,
+		}, 0); err != nil {
+			t.Fatal(err)
+		}
+		refining, err := st.TransitionPRWorkflowFenced(wf.WorkflowID, wf.FencingToken, store.PRStateRefining, "", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		editEntered := make(chan struct{})
+		releaseEdit := make(chan struct{})
+		var enterOnce sync.Once
+		rec.setOnEditMessage(func(payload map[string]any, callIndex int) {
+			if callIndex == 1 {
+				enterOnce.Do(func() { close(editEntered) })
+				<-releaseEdit
+			}
+		})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			sup.SendCurrentPRCardForTest(ctx, refining.WorkflowID, refining.TGThreadID)
+		}()
+		<-editEntered
+		if _, err := st.TransitionPRWorkflowFenced(refining.WorkflowID, refining.FencingToken, store.PRStateAwaitingTGDecision, "", 0); err != nil {
+			t.Fatal(err)
+		}
+		close(releaseEdit)
+		<-done
+		methods, payloads := rec.snapshot()
+		edits := editPayloads(methods, payloads)
+		if len(edits) != 2 {
+			t.Fatalf("expected exactly 2 editMessageText calls (stale + 1 bounded refresh), got %d (%v)", len(edits), methods)
+		}
+		lastEdit := edits[len(edits)-1]
+		lastText, _ := lastEdit["text"].(string)
+		if !strings.Contains(lastText, "待你拍板") || strings.Contains(lastText, "正在按意见复审") {
+			t.Fatalf("bounded refresh must converge to the latest 待你拍板 card, got %q", lastText)
+		}
+		markup, _ := lastEdit["reply_markup"].(map[string]any)
+		acts := callbackActions(markup)
+		if len(acts) == 0 || acts[0] != "pa" {
+			t.Fatalf("refreshed card must carry decision buttons with pa first, got %v", acts)
+		}
+	})
+}
+
+func TestPRControlPlane_StaleDecisionMsgWritebackCannotOverwriteNewGeneration(t *testing.T) {
+	_, st, _, _ := newPRRecordedSupervisorWithConfig(t)
+	wf, _, err := st.UpsertPRWorkflow(store.PRWorkflow{
+		RepoID: "repo-decision", PRNumber: 96, PRHeadSHA: "sha-decision-96",
+		TGChatID: -100, TGThreadID: 4242, State: store.PRStateAwaitingTGDecision,
+	}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldMsgID := int64(55)
+	if err := st.UpdatePRWorkflowTG(wf.WorkflowID, store.PRWorkflowTGUpdate{
+		TGDecisionMsgID: &oldMsgID,
+	}, 0); err != nil {
+		t.Fatal(err)
+	}
+	staleGen, _ := st.GetPRWorkflowByID(wf.WorkflowID)
+	// New generation lands: bumps rev and invalidates the stale card's buttons.
+	newGen, err := st.TransitionPRWorkflowFenced(wf.WorkflowID, staleGen.FencingToken,
+		store.PRStateRefining, "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newGen, err = st.TransitionPRWorkflowFenced(wf.WorkflowID, newGen.FencingToken,
+		store.PRStateAwaitingTGDecision, "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Generation 2 persists its own decision message ID 55 under the new rev.
+	newDecisionID := int64(55)
+	if err := st.UpdatePRWorkflowTG(wf.WorkflowID, store.PRWorkflowTGUpdate{
+		TGDecisionMsgID:      &newDecisionID,
+		ExpectedFencingToken: &newGen.FencingToken,
+		ExpectedRev:          &newGen.Rev,
+	}, 0); err != nil {
+		t.Fatal(err)
+	}
+	// Generation 1's slow sendMessage returns msg 777; its guarded writeback carries the
+	// stale rev/fencing token and must NOT overwrite generation 2's persisted msg ID 55.
+	staleMsgID := int64(777)
+	if err := st.UpdatePRWorkflowTG(wf.WorkflowID, store.PRWorkflowTGUpdate{
+		TGDecisionMsgID:      &staleMsgID,
+		ExpectedFencingToken: &staleGen.FencingToken,
+		ExpectedRev:          &staleGen.Rev,
+	}, 0); !errors.Is(err, store.ErrRevMismatch) {
+		t.Fatalf("stale decision writeback must fail with ErrRevMismatch, got %v", err)
+	}
+	final, _ := st.GetPRWorkflowByID(wf.WorkflowID)
+	if final.TGDecisionMsgID != 55 {
+		t.Fatalf("stale generation decision msg writeback must not overwrite newer ID 55, got %d", final.TGDecisionMsgID)
+	}
+}
+
+func newCustomTopicRecorder(t *testing.T, onCreate func(map[string]any)) (*httptest.Server, *daemon.Supervisor) {
+	t.Helper()
+	tg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method := strings.TrimPrefix(r.URL.Path, "/botTEST/")
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		if method == "createForumTopic" && onCreate != nil {
+			onCreate(payload)
+		}
+		if method == "createForumTopic" {
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"message_thread_id":4242}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":101}}`))
+	}))
+	sup, _, _ := newPRTestSupervisor(t, tg.URL)
+	return tg, sup
 }

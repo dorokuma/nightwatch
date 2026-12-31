@@ -132,7 +132,7 @@ func NewHostLLMProxy(cfg HostLLMProxyConfig) (*HostLLMProxy, error) {
 	}
 	client := &http.Client{
 		Transport: transport,
-		Timeout:   120 * time.Second,
+		Timeout:   300 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse // Never follow 3xx redirects.
 		},

@@ -3,6 +3,7 @@ package delivery
 import (
 	"fmt"
 	"html"
+	"regexp"
 	"strings"
 )
 
@@ -20,6 +21,7 @@ type PRCardInput struct {
 	GateTier             string
 	State                string
 	ProposedSemver       string
+	ExecutiveSummary     string
 	GoEvidenceSummary    string
 	ReviewerVerdict      string
 	OracleVerdict        string
@@ -34,7 +36,10 @@ type PRCardInput struct {
 }
 
 const prCardRuneLimit = 3700
-const prCardTruncationNote = "\n\n… [truncated; full details in .md attachment]"
+const prCardTruncationNote = "\n\n… 内容过长已省略，完整细节请查看下方完整报告附件"
+
+// Precompiled prefix stripper for pre-numbered checklist items (e.g. "NB1 NB1:", "MF2: ").
+var prCardItemPrefixRe = regexp.MustCompile(`(?i)^(MF|NB|SF|C)\d*(?:\s+(?:MF|NB|SF|C)\d*)?\s*[:：\-\.\)\]]+\s*`)
 
 // FormatPRDecisionCardHTML renders one high-density, hard-gated decision card plus its inline keyboard.
 // The rendered HTML is guaranteed <= 3700 runes (below clampTelegramText's 3950 ceiling) and is
@@ -76,11 +81,11 @@ func renderPRCardBody(in PRCardInput, budget int) (string, bool) {
 		safe := html.EscapeString(truncateRunes(text, maxRunes))
 		return appendPlain(prefix + safe + suffix)
 	}
-	writeChecklist := func(label string, items []string, prefix string) {
+	writeChecklist := func(label string, items []string, _ string) {
 		if len(items) == 0 {
 			return
 		}
-		if !appendPlain(fmt.Sprintf("\n<b>%s (%d)</b>\n", label, len(items))) {
+		if !appendPlain(fmt.Sprintf("\n<b>%s（%d 项）</b>\n", label, len(items))) {
 			return
 		}
 		max := len(items)
@@ -88,63 +93,149 @@ func renderPRCardBody(in PRCardInput, budget int) (string, bool) {
 			max = 8
 		}
 		for i := 0; i < max; i++ {
-			if !appendText(fmt.Sprintf("• <code>%s%d</code> ", prefix, i+1), items[i], "\n", 180) {
+			clean := strings.TrimSpace(prCardItemPrefixRe.ReplaceAllString(strings.TrimSpace(items[i]), ""))
+			if clean == "" {
+				clean = strings.TrimSpace(items[i])
+			}
+			if !appendText("• ", clean, "\n", 180) {
 				return
 			}
 		}
 		if len(items) > max {
-			appendPlain(fmt.Sprintf("… +%d more (see .md attachment)\n", len(items)-max))
+			appendPlain(fmt.Sprintf("… 另有 %d 项，详见完整报告附件\n", len(items)-max))
 		}
 	}
 	renderBody(appendPlain, appendText, writeChecklist, in)
 	return b.String(), dropped
 }
 
+func prCardSemverZH(semver string) string {
+	switch strings.TrimSpace(strings.ToLower(semver)) {
+	case "patch":
+		return "补丁版"
+	case "minor":
+		return "小版本"
+	case "major":
+		return "大版本"
+	case "skip_release":
+		return "仅合入不发版"
+	case "":
+		return "补丁版"
+	default:
+		return semver
+	}
+}
+
+func prCardTierZH(tier string) string {
+	switch strings.ToUpper(strings.TrimSpace(tier)) {
+	case "A":
+		return "低风险"
+	case "B":
+		return "中风险"
+	case "C":
+		return "高风险"
+	default:
+		return tier
+	}
+}
+
+func prCardVerdictZH(verdict string) string {
+	switch strings.ToUpper(strings.TrimSpace(verdict)) {
+	case "COMPLETED":
+		return "通过"
+	case "DEGRADED":
+		return "异常降级（已自动拦截）"
+	case "BLOCKED_PRE_GATE":
+		return "前置拦截（触碰受保护文件）"
+	default:
+		return verdict
+	}
+}
+
+// prCardShowsProposedSemver restricts the proposed-release label to states where a release
+// decision is still possible; blocked/terminal/discovered states must not imply an upcoming release.
+func prCardShowsProposedSemver(state string) bool {
+	switch state {
+	case "BLOCKED_PROTECTED_PATH", "BLOCKED", "REJECTED", "CLOSED_UPSTREAM", "DISCOVERED", "AWAITING_TG_ANSWER", "COMPLETED", "FAILED", "DEPLOYED":
+		return false
+	default:
+		return true
+	}
+}
+
 func renderBody(appendPlain func(string) bool, appendText func(string, string, string, int) bool,
 	writeChecklist func(string, []string, string), in PRCardInput) {
 	esc := html.EscapeString
 	shortID := shortCardLabel(in.WorkflowID)
-	statusBadge := "🟡 <b>PR AUDIT</b>"
+	statusBadge := "🟡 <b>正在自动审计</b>"
 	switch in.State {
+	case "DISCOVERED":
+		statusBadge = "🔎 <b>已发现新合并请求</b>"
+	case "AWAITING_TG_ANSWER":
+		statusBadge = "💬 <b>等待你回复确认</b>"
 	case "AWAITING_TG_DECISION":
-		statusBadge = "🟢 <b>PR READY FOR DECISION</b>"
+		statusBadge = "🟢 <b>待你拍板</b>"
+	case "PREPARING_WORKTREE", "PRE_GATE_CHECK", "AUDITING":
+		statusBadge = "🟡 <b>正在自动审计</b>"
+	case "REFINING":
+		statusBadge = "🟡 <b>正在按意见复审</b>"
+	case "APPROVED_QUEUED", "MERGING", "RELEASING", "DEPLOYING":
+		statusBadge = "🚀 <b>正在合入与上线</b>"
+	case "DEPLOYED":
+		statusBadge = "🚀 <b>已上线部署</b>"
 	case "BLOCKED_PROTECTED_PATH":
-		statusBadge = "🔴 <b>BLOCKED · PROTECTED PATH</b>"
+		statusBadge = "🔴 <b>已拦截·触碰受保护文件</b>"
+	case "BLOCKED":
+		statusBadge = "⛔ <b>已中止 / 阻塞</b>"
 	case "REJECTED":
-		statusBadge = "🗑 <b>REJECTED</b>"
+		statusBadge = "🗑 <b>已拒绝</b>"
 	case "CLOSED_UPSTREAM":
-		statusBadge = "🔕 <b>CLOSED UPSTREAM</b>"
+		statusBadge = "🔕 <b>上游已关闭</b>"
 	case "COMPLETED":
-		statusBadge = "✅ <b>COMPLETED</b>"
+		statusBadge = "✅ <b>已完成</b>"
+	case "FAILED":
+		statusBadge = "❌ <b>执行失败</b>"
 	}
-	appendPlain(fmt.Sprintf("%s · <code>%s</code> (rev %d)\n", statusBadge, esc(shortID), in.Rev))
-	appendPlain(fmt.Sprintf("📦 <code>%s</code> · PR #%d · Author <code>%s</code>", esc(in.RepoName), in.PRNumber, esc(in.PRAuthor)))
+	appendPlain(fmt.Sprintf("%s · <code>%s</code>（第 %d 版）\n", statusBadge, esc(shortID), in.Rev))
+	authorTag := ""
 	if in.IsExternal {
-		appendPlain(" · <b>EXTERNAL</b>")
+		authorTag = "（外部贡献者）"
+	}
+	appendPlain(fmt.Sprintf("📦 仓库 <code>%s</code> · PR #%d · 提交者 <code>%s</code>%s\n",
+		esc(in.RepoName), in.PRNumber, esc(in.PRAuthor), authorTag))
+	appendText("🔖 <b>标题：</b>", in.PRTitle, "\n", 160)
+	appendPlain(fmt.Sprintf("🌿 提交 <code>%s</code> · 风险档位 <code>%s</code>",
+		esc(truncateRunes(in.HeadSHA, 12)), esc(prCardTierZH(in.GateTier))))
+	if prCardShowsProposedSemver(in.State) {
+		appendPlain(fmt.Sprintf(" · 拟发版本 <code>%s</code>", esc(prCardSemverZH(in.ProposedSemver))))
+	}
+	if in.CostUSDMicros > 0 {
+		appendPlain(fmt.Sprintf(" · 本次费用 <code>$%.4f</code>", float64(in.CostUSDMicros)/1_000_000.0))
 	}
 	appendPlain("\n")
-	appendText("🔖 <b>Title:</b> ", in.PRTitle, "\n", 160)
-	appendPlain(fmt.Sprintf("🌿 <code>%s</code> · Gate <code>%s</code> · Semver <code>%s</code> · Cost <code>$%.4f</code>\n",
-		esc(truncateRunes(in.HeadSHA, 12)), esc(in.GateTier), esc(in.ProposedSemver), float64(in.CostUSDMicros)/1_000_000.0))
+
+	if summary := strings.TrimSpace(in.ExecutiveSummary); summary != "" {
+		appendText("📝 <b>白话说明与建议</b>\n", summary, "\n\n", 700)
+	}
 	if in.ParseError {
-		appendPlain("\n⛔ <b>AUDIT REPORT UNPARSEABLE (FAIL-CLOSED)</b>\n")
+		appendPlain("\n⛔ <b>审计报告无法解析（已自动按最保守方式拦截）</b>\n")
 	}
 	if len(in.ProtectedPathsHit) > 0 {
-		appendText("\n🛡 <b>Protected Paths Hit:</b> ", strings.Join(in.ProtectedPathsHit, ", "), "\n", 260)
+		appendText("\n🛡 <b>触碰的受保护文件：</b>", strings.Join(in.ProtectedPathsHit, "、"), "\n", 260)
 	}
 	if in.GoEvidenceSummary != "" {
-		appendText("\n🔬 <b>Go Gate:</b> ", in.GoEvidenceSummary, "\n", 500)
+		appendText("\n🔬 <b>自动化体检：</b>", in.GoEvidenceSummary, "\n", 500)
 	}
 	if in.ReviewerVerdict != "" {
-		appendText("🧑‍🔬 <b>Reviewer:</b> ", in.ReviewerVerdict, "\n", 300)
+		appendText("🧑‍🔬 <b>审查员：</b>", prCardVerdictZH(in.ReviewerVerdict), "\n", 300)
 	}
 	if in.OracleVerdict != "" {
-		appendText("🔮 <b>Oracle:</b> ", in.OracleVerdict, "\n", 300)
+		appendText("🔮 <b>红队复核：</b>", prCardVerdictZH(in.OracleVerdict), "\n", 300)
 	}
-	writeChecklist("⛔ Must Fix", in.MustFix, "MF")
-	writeChecklist("⚠️ Non-Bugfix / Scope", in.NonBugfix, "NB")
-	writeChecklist("🛠 Should Fix", in.ShouldFix, "SF")
-	writeChecklist("📥 Consider Inbox", in.ConsiderInbox, "C")
+	writeChecklist("⛔ 必须先修（阻断合并）", in.MustFix, "MF")
+	writeChecklist("⚠️ 非修故障改动（需确认是否接受）", in.NonBugfix, "NB")
+	writeChecklist("🛠 建议优化", in.ShouldFix, "SF")
+	writeChecklist("📥 后续备忘", in.ConsiderInbox, "C")
 }
 
 // buildPRDecisionKeyboard uses an explicit state whitelist. Any state outside the whitelist,
@@ -159,37 +250,34 @@ func buildPRDecisionKeyboard(in PRCardInput) map[string]any {
 	switch in.State {
 	case "AWAITING_TG_DECISION":
 		if in.ParseError || len(in.ProtectedPathsHit) > 0 {
-			return map[string]any{"inline_keyboard": [][]TelegramInlineButton{{cb("px", "❌ Reject / Ignore")}}}
+			return map[string]any{"inline_keyboard": [][]TelegramInlineButton{{cb("px", "❌ 拒绝 / 忽略")}}}
 		}
 		if len(in.MustFix) > 0 {
-			return map[string]any{"inline_keyboard": [][]TelegramInlineButton{{cb("pr", "✏️ Refine"), cb("px", "❌ Reject")}}}
+			return map[string]any{"inline_keyboard": [][]TelegramInlineButton{{cb("pr", "✏️ 提修改意见"), cb("px", "❌ 拒绝")}}}
 		}
-		semver := strings.TrimSpace(in.ProposedSemver)
-		if semver == "" {
-			semver = "patch"
-		}
+		semver := prCardSemverZH(in.ProposedSemver)
 		if len(in.NonBugfix) > 0 || len(in.ShouldFix) > 0 || len(in.ConsiderInbox) > 0 {
 			// Waiver lists present: NO pa (Approve, Release & Deploy) button.
 			return map[string]any{"inline_keyboard": [][]TelegramInlineButton{
-				{cb("pw", "✅ Accept Listed Items & Ship"), cb("pm", "✅ Accept Listed & Merge Only")},
-				{cb("pb", "🏷️ Bump: "+semver), cb("pr", "✏️ Refine"), cb("px", "❌ Reject")},
+				{cb("pw", "✅ 接受上述改动并上线"), cb("pm", "✅ 接受改动·仅合入")},
+				{cb("pb", "🏷️ 版本："+semver), cb("pr", "✏️ 提修改意见"), cb("px", "❌ 拒绝")},
 			}}
 		}
 		return map[string]any{"inline_keyboard": [][]TelegramInlineButton{
-			{cb("pa", "🚀 Approve, Release & Deploy"), cb("pm", "🔀 Merge Only"), cb("pb", "🏷️ Bump: "+semver)},
-			{cb("pr", "✏️ Refine"), cb("px", "❌ Reject")},
+			{cb("pa", "🚀 批准并上线发版"), cb("pm", "🔀 仅合并代码"), cb("pb", "🏷️ 版本："+semver)},
+			{cb("pr", "✏️ 提修改意见"), cb("px", "❌ 拒绝")},
 		}}
 	case "BLOCKED_PROTECTED_PATH":
-		return map[string]any{"inline_keyboard": [][]TelegramInlineButton{{cb("px", "❌ Reject / Ignore")}}}
+		return map[string]any{"inline_keyboard": [][]TelegramInlineButton{{cb("px", "❌ 拒绝 / 忽略")}}}
 	case "DEPLOYED":
-		return map[string]any{"inline_keyboard": [][]TelegramInlineButton{{cb("pd", "⏪ Emergency Rollback (pd)")}}}
+		return map[string]any{"inline_keyboard": [][]TelegramInlineButton{{cb("pd", "⏪ 紧急回滚到旧版")}}}
 	case "BLOCKED":
 		if in.CanEmergencyRollback {
-			return map[string]any{"inline_keyboard": [][]TelegramInlineButton{{cb("pd", "⏪ Emergency Rollback (pd)")}}}
+			return map[string]any{"inline_keyboard": [][]TelegramInlineButton{{cb("pd", "⏪ 紧急回滚到旧版")}}}
 		}
 		return nil
 	case "PREPARING_WORKTREE", "PRE_GATE_CHECK", "AUDITING", "REFINING":
-		return map[string]any{"inline_keyboard": [][]TelegramInlineButton{{cb("pk", "🛑 Abort Audit")}}}
+		return map[string]any{"inline_keyboard": [][]TelegramInlineButton{{cb("pk", "🛑 中止本次审计")}}}
 	default:
 		return nil
 	}

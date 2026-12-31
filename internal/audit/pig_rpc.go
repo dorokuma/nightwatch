@@ -88,7 +88,7 @@ func WriteSandboxModelsJSON(dir string, cfg RoleConfig) error {
 				"apiKey":  cfg.APIKey,
 				"models": []map[string]any{
 					{"id": cfg.Model, "name": cfg.Model, "api": "openai-completions",
-						"contextWindow": 32000, "maxTokens": 512},
+						"contextWindow": 128000, "maxTokens": 8192},
 				},
 			},
 		},
@@ -116,7 +116,9 @@ func ParseRPCFrame(line string) (map[string]any, error) {
 	return frame, nil
 }
 
-// ExtractAssistantText collects text blocks from a message_end/turn_end assistant message.
+// ExtractAssistantText is a helper that collects text content blocks from an assistant
+// message frame. ConsumeRPCStream only accepts text from a final message_end frame,
+// never from turn_end/message_start/message_update or tool-result turns.
 func ExtractAssistantText(frame map[string]any) string {
 	msg, ok := frame["message"].(map[string]any)
 	if !ok || msg["role"] != "assistant" {
@@ -169,8 +171,11 @@ func ExtractAssistantError(frame map[string]any) string {
 	if strings.TrimSpace(errMsg) != "" {
 		return strings.TrimSpace(errMsg)
 	}
+	if strings.EqualFold(stopReason, "length") {
+		return "模型输出超出长度上限被截断（已按失败处理）"
+	}
 	if strings.EqualFold(stopReason, "error") || strings.EqualFold(stopReason, "aborted") {
-		return "assistant stopReason=" + stopReason
+		return "模型调用异常中断"
 	}
 	return ""
 }
@@ -222,8 +227,27 @@ func ConsumeRPCStream(ctx context.Context, stdin io.WriteCloser, stdout io.Reade
 		if errText := ExtractAssistantError(frame); errText != "" {
 			lastErr = errText
 		}
-		if text := ExtractAssistantText(frame); text != "" {
-			lastText = text
+		// Tool execution results start a new model turn; clear the previous turn's
+		// intermediate probing text so it can never leak as the final report when
+		// the final turn produces no assistant text.
+		if typ == "tool_execution_end" {
+			lastText = ""
+		}
+		if msg, ok := frame["message"].(map[string]any); ok && msg["role"] == "toolResult" {
+			lastText = ""
+		}
+		// Only a final message_end assistant frame determines the answer. turn_end and
+		// message_start/update are intermediate turns and must never overwrite lastText.
+		// A toolUse final turn clears lastText so probing text cannot impersonate the report.
+		if typ == "message_end" {
+			if msg, ok := frame["message"].(map[string]any); ok && msg["role"] == "assistant" {
+				stopReason, _ := msg["stopReason"].(string)
+				if strings.EqualFold(stopReason, "toolUse") {
+					lastText = ""
+				} else {
+					lastText = ExtractAssistantText(frame)
+				}
+			}
 		}
 		if typ == "agent_settled" {
 			settled = true
@@ -237,7 +261,7 @@ func ConsumeRPCStream(ctx context.Context, stdin io.WriteCloser, stdout io.Reade
 		return lastText, settled, ctx.Err()
 	}
 	if lastErr != "" {
-		return lastText, settled, fmt.Errorf("pig rpc model error: %s", lastErr)
+		return lastText, settled, fmt.Errorf("模型调用失败：%s", lastErr)
 	}
 	if !ackSeen && !settled {
 		tail := ""
@@ -245,13 +269,13 @@ func ConsumeRPCStream(ctx context.Context, stdin io.WriteCloser, stdout io.Reade
 		case tail = <-stderr:
 		default:
 		}
-		return lastText, false, fmt.Errorf("pig rpc prompt never acknowledged (stderr=%s)", truncateAudit(tail, 500))
+		return lastText, false, fmt.Errorf("模型请求未被接受（stderr=%s）", truncateAudit(tail, 500))
 	}
 	if !settled {
-		return lastText, false, errors.New("pig rpc stream ended before agent_settled (truncated response, fail-closed)")
+		return lastText, false, errors.New("模型回复中途断开未完整结束（已按失败处理）")
 	}
 	if strings.TrimSpace(lastText) == "" {
-		return "", settled, errors.New("pig rpc settled with empty assistant response (fail-closed)")
+		return "", settled, errors.New("模型未返回任何内容（已按失败处理）")
 	}
 	return lastText, settled, nil
 }
@@ -303,7 +327,7 @@ func (SandboxPigRoleRunner) RunRole(ctx context.Context, req RoleRequest) (RoleR
 			" --agent-dir " + agentDir +
 			" --no-extensions --no-mcp --no-skills --no-prompt-templates --no-themes --no-context-files" +
 			" --offline --provider proxy --model " + shellQuote(roleCfg.Model) +
-			" --no-tools --system-prompt " + shellQuote(req.RolePrompt),
+			" --tools read,grep,find,ls --system-prompt " + shellQuote(req.RolePrompt),
 	}, "\n")
 	bootstrapPath := req.Stage.Run + "/pig-bootstrap.sh"
 	_ = os.Remove(bootstrapPath)

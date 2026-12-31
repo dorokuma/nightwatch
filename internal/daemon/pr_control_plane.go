@@ -8,6 +8,7 @@ import (
 	"html"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dorokuma/nightwatch/internal/delivery"
@@ -95,7 +96,7 @@ func (s *Supervisor) onPRHeadDrifted(ctx context.Context, wf store.PRWorkflow) {
 	if tc := s.telegramChannel(); tc != nil && wf.TGThreadID > 0 && s.cfg.Delivery.Telegram.ForumTopicsEnabled {
 		_ = tc.ReopenForumTopic(ctx, tc.ChatID, wf.TGThreadID)
 		_, _ = tc.SendHTMLInThread(ctx, tc.ChatID, wf.TGThreadID,
-			fmt.Sprintf("🔁 <b>Head-Drift detected</b> — PR #%d advanced to <code>%s</code>. Previous approvals and pending prompts were invalidated (rev %d).",
+			fmt.Sprintf("🔁 <b>代码有更新，已重新开局</b> —— PR #%d 已推进到新提交 <code>%s</code>。之前的批准和待确认提醒均已作废（第 %d 版）。",
 				wf.PRNumber, html.EscapeString(shortPRSHA(wf.PRHeadSHA)), wf.Rev), nil, true)
 		s.sendCurrentPRCard(ctx, wf.WorkflowID, wf.TGThreadID)
 	}
@@ -118,7 +119,16 @@ func (s *Supervisor) ensurePRForumTopic(ctx context.Context, wf store.PRWorkflow
 	if tc == nil || strings.TrimSpace(tc.ChatID) == "" {
 		return
 	}
-	name := fmt.Sprintf("PR #%d %s", wf.PRNumber, truncateRunes(wf.PRTitle, 90))
+	repoName := strings.TrimSpace(wf.RepoID)
+	if repo, ok := s.cfg.RepoByID(wf.RepoID); ok && strings.TrimSpace(repo.Name) != "" {
+		repoName = strings.TrimSpace(repo.Name)
+	}
+	var name string
+	if repoName == "" || repoName == fmt.Sprintf("PR #%d", wf.PRNumber) {
+		name = fmt.Sprintf("PR #%d", wf.PRNumber)
+	} else {
+		name = fmt.Sprintf("%s PR #%d", repoName, wf.PRNumber)
+	}
 	threadID, err := tc.CreateForumTopic(ctx, tc.ChatID, name)
 	if err != nil {
 		return
@@ -181,6 +191,7 @@ func applyPRGateEvidence(card *delivery.PRCardInput, wf store.PRWorkflow) {
 	}
 	if strings.TrimSpace(wf.AuditReportJSON) != "" {
 		var report struct {
+			Summary           string   `json:"summary"`
 			GoEvidenceSummary string   `json:"go_evidence_summary"`
 			ReviewerVerdict   string   `json:"reviewer_verdict"`
 			OracleVerdict     string   `json:"oracle_verdict"`
@@ -192,8 +203,9 @@ func applyPRGateEvidence(card *delivery.PRCardInput, wf store.PRWorkflow) {
 		}
 		if err := json.Unmarshal([]byte(wf.AuditReportJSON), &report); err != nil {
 			card.ParseError = true
-			card.ProtectedPathsHit = appendUnique(card.ProtectedPathsHit, "audit report unparseable (fail-closed)")
+			card.ProtectedPathsHit = appendUnique(card.ProtectedPathsHit, "审计报告无法解析（已按最保守方式拦截）")
 		} else {
+			card.ExecutiveSummary = strings.TrimSpace(report.Summary)
 			card.MustFix = appendUnique(card.MustFix, report.MustFix...)
 			card.NonBugfix = appendUnique(card.NonBugfix, report.NonBugfix...)
 			card.ShouldFix = appendUnique(card.ShouldFix, report.ShouldFix...)
@@ -212,23 +224,23 @@ func applyPRGateEvidence(card *delivery.PRCardInput, wf store.PRWorkflow) {
 		}
 		if err := json.Unmarshal([]byte(wf.GoGateEvidenceJSON), &evidence); err != nil {
 			card.ParseError = true
-			card.ProtectedPathsHit = appendUnique(card.ProtectedPathsHit, "go gate evidence unparseable (fail-closed)")
+			card.ProtectedPathsHit = appendUnique(card.ProtectedPathsHit, "自动化体检结果无法解析（已按最保守方式拦截）")
 		} else {
 			card.ProtectedPathsHit = appendUnique(card.ProtectedPathsHit, evidence.ProtectedPathsHit...)
 			if evidence.VerifyPassed != nil && !*evidence.VerifyPassed {
-				card.MustFix = appendUnique(card.MustFix, "go gate verify_passed=false (fail-closed)")
+				card.MustFix = appendUnique(card.MustFix, "自动化体检未通过（已自动拦截，不能直接合入）")
 			}
-			if evidence.Summary != "" {
-				if card.GoEvidenceSummary != "" {
-					card.GoEvidenceSummary += " · " + evidence.Summary
-				} else {
-					card.GoEvidenceSummary = evidence.Summary
+			if summary := strings.TrimSpace(evidence.Summary); summary != "" {
+				if card.GoEvidenceSummary == "" {
+					card.GoEvidenceSummary = summary
+				} else if !strings.Contains(card.GoEvidenceSummary, summary) {
+					card.GoEvidenceSummary += " · " + summary
 				}
 			}
 		}
 	}
 	if wf.State == store.PRStateBlockedProtected && len(card.ProtectedPathsHit) == 0 {
-		card.ProtectedPathsHit = appendUnique(card.ProtectedPathsHit, "protected control-plane path (fail-closed)")
+		card.ProtectedPathsHit = appendUnique(card.ProtectedPathsHit, "触碰受保护的控制文件（已自动拦截）")
 	}
 }
 
@@ -239,10 +251,10 @@ func prApprovalGuardError(card delivery.PRCardInput, action string) error {
 		return store.ErrPRWorkflowProtectedPathLocked
 	}
 	if len(card.MustFix) > 0 {
-		return errors.New("must-fix findings block approval; use Refine (pr) or Reject (px)")
+		return errors.New("存在必须先修的问题，暂不能批准；请使用「提修改意见」或「拒绝」")
 	}
 	if action == "pa" && (len(card.NonBugfix) > 0 || len(card.ShouldFix) > 0 || len(card.ConsiderInbox) > 0) {
-		return errors.New("listed waiver items require pw (Accept Listed Items & Ship), not pa")
+		return errors.New("有待确认的豁免清单，请点「接受上述改动并上线」(pw)，不能直接点 pa")
 	}
 	return nil
 }
@@ -252,7 +264,7 @@ func prApprovalGuardError(card delivery.PRCardInput, action string) error {
 func (s *Supervisor) prApprovalStateGuard(action string) func(cur store.PRWorkflow) error {
 	return func(cur store.PRWorkflow) error {
 		if cur.State != store.PRStateAwaitingTGDecision {
-			return fmt.Errorf("PR workflow is in state %s (expected %s)", cur.State, store.PRStateAwaitingTGDecision)
+			return fmt.Errorf("当前状态为 %s，批准操作仅适用于待你拍板状态", zhPRStateHint(cur.State))
 		}
 		card := s.currentPRCardInput(cur)
 		return prApprovalGuardError(card, action)
@@ -262,12 +274,12 @@ func (s *Supervisor) prApprovalStateGuard(action string) func(cur store.PRWorkfl
 // prSemverChangeGuard blocks modifying proposed_semver when gate findings are unresolved.
 func prSemverChangeGuard(cur store.PRWorkflow) error {
 	if cur.State != store.PRStateAwaitingTGDecision {
-		return fmt.Errorf("semver change requires %s (current: %s)", store.PRStateAwaitingTGDecision, cur.State)
+		return fmt.Errorf("切换拟发版本仅适用于待你拍板状态（当前状态：%s）", zhPRStateHint(cur.State))
 	}
 	card := delivery.PRCardInput{}
 	applyPRGateEvidence(&card, cur)
 	if card.ParseError || len(card.ProtectedPathsHit) > 0 || len(card.MustFix) > 0 {
-		return errors.New("must-fix, protected-path or unparseable audit findings block semver changes; use Refine (pr) or Reject (px)")
+		return errors.New("存在必须先修的问题、受保护文件拦截或报告无法解析，不能修改发版档位；请使用「提修改意见」或「拒绝」")
 	}
 	return nil
 }
@@ -304,7 +316,27 @@ func renderPRReportMarkdown(report string) string {
 	return b.String()
 }
 
+// lockPRCard returns the unlock function for a per-workflow mutex, serializing
+// sendCurrentPRCard calls for the same PR workflow so concurrent card renders
+// (e.g. promptPRRefine vs pr_audit_worker) can never interleave stale generations.
+func (s *Supervisor) lockPRCard(wfID string) func() {
+	s.prCardLockMu.Lock()
+	if s.prCardLocks == nil {
+		s.prCardLocks = make(map[string]*sync.Mutex)
+	}
+	mu, ok := s.prCardLocks[wfID]
+	if !ok {
+		mu = &sync.Mutex{}
+		s.prCardLocks[wfID] = mu
+	}
+	s.prCardLockMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
+
 func (s *Supervisor) sendCurrentPRCard(ctx context.Context, wfID string, threadID int64) {
+	unlock := s.lockPRCard(wfID)
+	defer unlock()
 	wf, err := s.store.GetPRWorkflowByID(wfID)
 	if err != nil {
 		return
@@ -313,6 +345,20 @@ func (s *Supervisor) sendCurrentPRCard(ctx context.Context, wfID string, threadI
 	if tc == nil || strings.TrimSpace(tc.ChatID) == "" {
 		return
 	}
+	s.renderPRCardGeneration(ctx, tc, wf, threadID)
+	// Oracle S-R3-1 bounded drift compensation: if the DB generation advanced while the card
+	// render was in flight, re-render exactly once from the latest generation so the visible
+	// Telegram card converges to the newest state instead of lingering on a stale card.
+	if latest, lErr := s.store.GetPRWorkflowByID(wfID); lErr == nil &&
+		(latest.Rev != wf.Rev || latest.FencingToken != wf.FencingToken || latest.State != wf.State) {
+		s.renderPRCardGeneration(ctx, tc, latest, threadID)
+	}
+}
+
+// renderPRCardGeneration renders one card generation: edit the existing decision message when
+// present, otherwise send a fresh one, then upload the audit .md attachment when the state
+// guard allows.
+func (s *Supervisor) renderPRCardGeneration(ctx context.Context, tc *delivery.TelegramChannel, wf store.PRWorkflow, threadID int64) {
 	cardHTML, markup := delivery.FormatPRDecisionCardHTML(s.currentPRCardInput(wf))
 	nowMs := time.Now().UnixMilli()
 	var msgID int64
@@ -322,21 +368,27 @@ func (s *Supervisor) sendCurrentPRCard(ctx context.Context, wfID string, threadI
 		}
 	}
 	if msgID == 0 {
-		msgID, err = tc.SendHTMLInThread(ctx, tc.ChatID, threadID, cardHTML, markup, false)
+		msgID, err := tc.SendHTMLInThread(ctx, tc.ChatID, threadID, cardHTML, markup, false)
 		if err == nil && msgID > 0 {
 			_ = s.store.UpdatePRWorkflowTG(wf.WorkflowID, store.PRWorkflowTGUpdate{
-				TGDecisionMsgID: &msgID,
+				TGDecisionMsgID:      &msgID,
+				ExpectedFencingToken: &wf.FencingToken,
+				ExpectedRev:          &wf.Rev,
 			}, nowMs)
 		}
 	}
-	if wf.TGReportDocMsgID == 0 && len(strings.TrimSpace(wf.AuditReportJSON)) > 200 {
+	if wf.TGReportDocMsgID == 0 &&
+		(wf.State == store.PRStateAwaitingTGDecision || wf.State == store.PRStateBlockedProtected) &&
+		len(strings.TrimSpace(wf.AuditReportJSON)) > 200 {
 		filename := fmt.Sprintf("pr-%d-%s-audit.md", wf.PRNumber, shortPRSHA(wf.PRHeadSHA))
 		docID, err := tc.SendDocumentInThread(ctx, tc.ChatID, threadID, filename,
 			[]byte(renderPRReportMarkdown(wf.AuditReportJSON)),
-			fmt.Sprintf("📄 Full audit report for PR #%d", wf.PRNumber), true)
+			fmt.Sprintf("📄 PR #%d 完整中文审计报告", wf.PRNumber), true)
 		if err == nil && docID > 0 {
 			_ = s.store.UpdatePRWorkflowTG(wf.WorkflowID, store.PRWorkflowTGUpdate{
-				TGReportDocMsgID: &docID,
+				TGReportDocMsgID:     &docID,
+				ExpectedFencingToken: &wf.FencingToken,
+				ExpectedRev:          &wf.Rev,
 			}, nowMs)
 		}
 	}
@@ -416,9 +468,9 @@ func (s *Supervisor) PRDecisionFromTelegram(ctx context.Context, action, wfSuffi
 		}
 		s.sendCurrentPRCard(ctx, updated.WorkflowID, updated.TGThreadID)
 		if action == "pa" || action == "pw" {
-			return fmt.Sprintf("✅ Approved PR #%d (rev %d) for merge, release & deploy by %s", updated.PRNumber, updated.Rev, actor), nil
+			return fmt.Sprintf("✅ 已批准 PR #%d（第 %d 版），由 %s 确认合入、发版并部署", updated.PRNumber, updated.Rev, actor), nil
 		}
-		return fmt.Sprintf("🔀 Approved PR #%d (rev %d) merge-only by %s", updated.PRNumber, updated.Rev, actor), nil
+		return fmt.Sprintf("🔀 已批准 PR #%d（第 %d 版）仅合并代码，由 %s 确认", updated.PRNumber, updated.Rev, actor), nil
 
 	case "pb":
 		if err := prSemverChangeGuard(wf); err != nil {
@@ -431,7 +483,7 @@ func (s *Supervisor) PRDecisionFromTelegram(ctx context.Context, action, wfSuffi
 			return "", err
 		}
 		s.sendCurrentPRCard(ctx, updated.WorkflowID, updated.TGThreadID)
-		return fmt.Sprintf("🏷️ Semver bump confirmed for PR #%d (rev %d)", updated.PRNumber, updated.Rev), nil
+		return fmt.Sprintf("🏷️ PR #%d（第 %d 版）拟发版本已切换为 %s", updated.PRNumber, updated.Rev, zhSemverHint(wantSemver)), nil
 
 	case "px":
 		updated, err := s.store.ApplyPRDecisionCAS(wf.WorkflowID, rev, wf.PRHeadSHA, store.PRStateRejected, "", "", "", nowMs)
@@ -441,13 +493,13 @@ func (s *Supervisor) PRDecisionFromTelegram(ctx context.Context, action, wfSuffi
 		_, _ = s.store.SupersedePromptsForTarget("pr_workflow", updated.WorkflowID, nowMs)
 		s.schedulePRTopicClose(updated.WorkflowID, nowMs)
 		s.sendCurrentPRCard(ctx, updated.WorkflowID, updated.TGThreadID)
-		return fmt.Sprintf("❌ Rejected PR #%d (rev %d) by %s", updated.PRNumber, updated.Rev, actor), nil
+		return fmt.Sprintf("❌ 已拒绝 PR #%d（第 %d 版），操作人 %s", updated.PRNumber, updated.Rev, actor), nil
 
 	case "pk":
 		switch wf.State {
 		case store.PRStatePreparingWorktree, store.PRStatePreGateCheck, store.PRStateAuditing, store.PRStateRefining:
 		default:
-			return "", fmt.Errorf("abort active PR audit is only valid in active audit states (current: %s)", wf.State)
+			return "", fmt.Errorf("只能中止正在进行审计或复审的 PR（当前状态：%s）", zhPRStateHint(wf.State))
 		}
 		updated, err := s.store.ApplyPRDecisionCAS(wf.WorkflowID, rev, wf.PRHeadSHA, store.PRStateBlocked, "", "", "", nowMs)
 		if err != nil {
@@ -455,13 +507,13 @@ func (s *Supervisor) PRDecisionFromTelegram(ctx context.Context, action, wfSuffi
 		}
 		_, _ = s.store.SupersedePromptsForTarget("pr_workflow", updated.WorkflowID, nowMs)
 		s.sendCurrentPRCard(ctx, updated.WorkflowID, updated.TGThreadID)
-		return fmt.Sprintf("🛑 Aborted active PR audit for PR #%d (rev %d) by %s", updated.PRNumber, updated.Rev, actor), nil
+		return fmt.Sprintf("🛑 已中止 PR #%d（第 %d 版）的本次审计，操作人 %s", updated.PRNumber, updated.Rev, actor), nil
 
 	case "pd":
 		switch wf.State {
 		case store.PRStateDeployed, store.PRStateBlocked:
 		default:
-			return "", fmt.Errorf("emergency rollback is only valid for DEPLOYED or post-swap BLOCKED workflows (current: %s)", wf.State)
+			return "", fmt.Errorf("紧急回滚仅适用于已上线部署或已中止/阻塞（可回滚）的 PR（当前状态：%s）", zhPRStateHint(wf.State))
 		}
 		if rev != wf.Rev {
 			return "", store.ErrRevMismatch
@@ -471,7 +523,7 @@ func (s *Supervisor) PRDecisionFromTelegram(ctx context.Context, action, wfSuffi
 
 	case "pr":
 		if wf.State != store.PRStateAwaitingTGDecision {
-			return "", fmt.Errorf("refine (pr) requires %s (current: %s)", store.PRStateAwaitingTGDecision, wf.State)
+			return "", fmt.Errorf("「提修改意见」需要在待你拍板状态下操作（当前状态：%s）", zhPRStateHint(wf.State))
 		}
 		if rev != wf.Rev {
 			return "", store.ErrRevMismatch
@@ -495,9 +547,37 @@ func (s *Supervisor) applyPRBump(ctx context.Context, wf store.PRWorkflow, targe
 			return "", err
 		}
 		s.sendCurrentPRCard(ctx, updated.WorkflowID, updated.TGThreadID)
-		return fmt.Sprintf("🏷️ Bumped to <code>%s</code> (rev %d)", html.EscapeString(want), updated.Rev), nil
+		return fmt.Sprintf("🏷️ 拟发版本已切换为 %s（第 %d 版）", zhSemverHint(want), updated.Rev), nil
 	default:
-		return "Usage: <code>/bump patch|minor|major|skip_release</code>", nil
+		return "用法：<code>/bump patch|minor|major|skip_release</code>", nil
+	}
+}
+
+func zhSemverHint(semver string) string {
+	switch semver {
+	case "patch":
+		return "补丁版"
+	case "minor":
+		return "小版本"
+	case "major":
+		return "大版本"
+	case "skip_release":
+		return "仅合入不发版"
+	default:
+		return semver
+	}
+}
+
+func zhTierHint(tier string) string {
+	switch strings.ToUpper(strings.TrimSpace(tier)) {
+	case "A":
+		return "低风险"
+	case "B":
+		return "中风险"
+	case "C":
+		return "高风险"
+	default:
+		return tier
 	}
 }
 
@@ -531,11 +611,13 @@ func (s *Supervisor) promptPRRefine(ctx context.Context, wf store.PRWorkflow, re
 				return "", err
 			}
 			finalRev = updated.Rev
-			// Invalidate the old card's decision buttons immediately by refreshing in place.
+			// REFINING is not in sendCurrentPRCard's upload whitelist, and the refreshed audit
+			// report landing atomically zeroes tg_report_doc_msg_id in UpdatePRWorkflowAuditArtifacts,
+			// so no separate non-atomic doc-marker reset is needed here.
 			s.sendCurrentPRCard(ctx, updated.WorkflowID, updated.TGThreadID)
 		}
 		// Guidance was recorded immediately: do NOT create a stale pending prompt with the old rev.
-		return fmt.Sprintf("✏️ Refinement guidance recorded for PR #%d (rev %d)", wf.PRNumber, finalRev), nil
+		return fmt.Sprintf("✏️ 已记录 PR #%d（第 %d 版）的修改意见，正在重新复审", wf.PRNumber, finalRev), nil
 	}
 	tc := s.telegramChannel()
 	chatID := ""
@@ -547,7 +629,7 @@ func (s *Supervisor) promptPRRefine(ctx context.Context, wf store.PRWorkflow, re
 		// Send the ForceReply prompt first so the persisted prompt_msg_id matches the real
 		// Telegram message_id; Reply-to-message routing then hits this exact prompt.
 		id, sendErr := tc.SendHTMLInThread(ctx, tc.ChatID, wf.TGThreadID,
-			fmt.Sprintf("✏️ <b>Refine requested</b> for PR #%d (rev %d). Reply in this topic with your guidance.", wf.PRNumber, rev),
+			fmt.Sprintf("✏️ <b>请提出修改意见</b>：PR #%d（第 %d 版）。请直接在本主题里回复你的具体要求。", wf.PRNumber, rev),
 			map[string]any{"force_reply": true}, false)
 		if sendErr != nil {
 			return "", fmt.Errorf("send refine prompt: %w", sendErr)
@@ -572,7 +654,7 @@ func (s *Supervisor) promptPRRefine(ctx context.Context, wf store.PRWorkflow, re
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("✏️ Pending refinement prompt saved for PR #%d (rev %d)", wf.PRNumber, rev), nil
+	return fmt.Sprintf("✏️ 已保存 PR #%d（第 %d 版）的修改意见提醒，请直接回复该提醒", wf.PRNumber, rev), nil
 }
 
 func (s *Supervisor) PRListFromTelegram(_ context.Context, _ string, _ int64, _ string) (string, error) {
@@ -581,16 +663,57 @@ func (s *Supervisor) PRListFromTelegram(_ context.Context, _ string, _ int64, _ 
 		return "", err
 	}
 	if len(wfs) == 0 {
-		return "✨ <b>No PR workflows yet.</b>", nil
+		return "✨ <b>目前还没有 PR 任务。</b>", nil
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "📋 <b>Active PR Workflows (%d)</b>\n", len(wfs))
+	fmt.Fprintf(&b, "📋 <b>进行中的 PR 任务（%d 个）</b>\n", len(wfs))
 	for _, wf := range wfs {
-		fmt.Fprintf(&b, "• PR #%d <code>%s</code> · <code>%s</code> · rev %d · %s\n",
+		fmt.Fprintf(&b, "• PR #%d <code>%s</code> · <code>%s</code> · 第 %d 版 · %s\n",
 			wf.PRNumber, html.EscapeString(shortCardLabel(wf.WorkflowID)),
-			html.EscapeString(truncateRunes(wf.PRTitle, 60)), wf.Rev, html.EscapeString(wf.State))
+			html.EscapeString(truncateRunes(wf.PRTitle, 60)), wf.Rev, html.EscapeString(zhPRStateHint(wf.State)))
 	}
 	return b.String(), nil
+}
+
+func zhPRStateHint(state string) string {
+	switch state {
+	case store.PRStateDiscovered:
+		return "已发现"
+	case store.PRStatePreparingWorktree:
+		return "准备审计环境"
+	case store.PRStatePreGateCheck:
+		return "前置安全检查"
+	case store.PRStateAuditing:
+		return "正在自动审计"
+	case store.PRStateAwaitingTGDecision:
+		return "待你拍板"
+	case store.PRStateRefining:
+		return "正在按意见复审"
+	case store.PRStateApprovedQueued:
+		return "已批准待合入"
+	case store.PRStateMerging:
+		return "正在合并"
+	case store.PRStateReleasing:
+		return "正在发版"
+	case store.PRStateDeploying:
+		return "正在部署"
+	case store.PRStateDeployed:
+		return "已上线部署"
+	case store.PRStateBlocked:
+		return "已中止 / 阻塞"
+	case store.PRStateBlockedProtected:
+		return "已拦截·触碰受保护文件"
+	case store.PRStateRejected:
+		return "已拒绝"
+	case store.PRStateClosedUpstream:
+		return "上游已关闭"
+	case store.PRStateCompleted:
+		return "已完成"
+	case store.PRStateFailed:
+		return "执行失败"
+	default:
+		return state
+	}
 }
 
 func (s *Supervisor) PRTextFromTelegram(ctx context.Context, chatID string, threadID int64, userID int64, actor, text string, replyToMsgID int64) (string, error) {
@@ -631,12 +754,12 @@ func (s *Supervisor) PRTextFromTelegram(ctx context.Context, chatID string, thre
 	case "/approve":
 		wantRev, pErr := strconv.Atoi(rest)
 		if rest == "" || pErr != nil || wantRev < 0 {
-			return "Usage: /approve <rev>", nil
+			return "用法：/approve <rev>", nil
 		}
 		cardForApprove := s.currentPRCardInput(wf)
 		if cardForApprove.ParseError || len(cardForApprove.ProtectedPathsHit) > 0 || len(cardForApprove.MustFix) > 0 ||
 			len(cardForApprove.NonBugfix) > 0 || len(cardForApprove.ShouldFix) > 0 || len(cardForApprove.ConsiderInbox) > 0 {
-			return "⚠️ Approval blocked by gate findings or waiver list; use the card's corresponding button instead.", nil
+			return "⚠️ 当前存在必须先修的问题、受保护文件拦截或待确认清单，请直接点击卡片上的对应按钮。", nil
 		}
 		return s.PRDecisionFromTelegram(ctx, "pa", wf.WorkflowID, wantRev, actor)
 	case "/reject":
@@ -663,7 +786,7 @@ func (s *Supervisor) PRTextFromTelegram(ctx context.Context, chatID string, thre
 	switch {
 	case intent == delivery.PRIntentApproveRelease || intent == delivery.PRIntentMergeOnly:
 		if card.ParseError || len(card.ProtectedPathsHit) > 0 || wf.State == store.PRStateBlockedProtected || len(card.MustFix) > 0 {
-			return "⛔ Approval blocked by protected-path or must-fix findings; use the card's buttons instead.", nil
+			return "⛔ 当前存在受保护文件拦截或必须先修的问题，请点击卡片上的按钮处理。", nil
 		}
 		// Approval intent NEVER transitions state directly: emit a prefilled 1-tap confirmation button.
 		text, markup := delivery.BuildConfirmApproveButton(wfSuffix, wf.Rev, wf.ProposedSemver,
@@ -683,13 +806,13 @@ func (s *Supervisor) PRTextFromTelegram(ctx context.Context, chatID string, thre
 	case intent == delivery.PRIntentAsk:
 		// Strictly read-only: NEVER write MessagesJSON, NEVER transition to REFINING,
 		// NEVER bump rev or invalidate existing card buttons.
-		return fmt.Sprintf("ℹ️ <b>PR #%d</b> · state <code>%s</code> · gate <code>%s</code> · rev <code>%d</code> · must-fix %d · protected %d · waiver items %d. Use the card buttons to decide.",
-			wf.PRNumber, html.EscapeString(wf.State), html.EscapeString(wf.GateTier), wf.Rev,
+		return fmt.Sprintf("ℹ️ <b>PR #%d</b> · 当前状态 <code>%s</code> · 风险档位 <code>%s</code> · 第 <code>%d</code> 版 · 必须先修 %d 项 · 受保护文件 %d 项 · 待确认改动 %d 项。请使用卡片上的按钮做决定。",
+			wf.PRNumber, html.EscapeString(zhPRStateHint(wf.State)), html.EscapeString(zhTierHint(wf.GateTier)), wf.Rev,
 			len(card.MustFix), len(card.ProtectedPathsHit), len(card.NonBugfix)+len(card.ShouldFix)+len(card.ConsiderInbox)), nil
 	case intent == delivery.PRIntentRefine:
 		return s.promptPRRefine(ctx, wf, wf.Rev, actor, text)
 	default:
-		return "🤔 Could not classify that as a PR action. Use /approve, /reject, /bump, or reply to a refinement prompt.", nil
+		return "🤔 没看懂你的意思，请使用 /approve、/reject、/bump，或直接回复修改意见提醒。", nil
 	}
 }
 

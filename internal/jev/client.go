@@ -107,20 +107,20 @@ type GateScanInput struct {
 func (c *Client) ReturnTriage(ctx context.Context, in TriageInput) Result {
 	questions := map[string]any{
 		"states_conclusion": map[string]any{
-			"type":     "noul",
-			"question": "Does the report state a clear conclusion?",
+			"type":         "noul",
+			"instructions": "Does the report state a clear conclusion?",
 		},
 		"kind": map[string]any{
-			"type":     "choice",
-			"question": "Classify the delivery outcome of this subagent return.",
-			"criteria": []map[string]string{
-				{"label": "normal_delivery", "description": "Complete normal delivery"},
-				{"label": "evidence_incomplete", "description": "Missing required evidence"},
-				{"label": "empty_return", "description": "Empty or missing return"},
-				{"label": "provider_error", "description": "Upstream model or provider error"},
-				{"label": "exec_timeout", "description": "Execution timeout"},
-				{"label": "refusal", "description": "Refusal to perform task"},
-				{"label": "truncated", "description": "Truncated output"},
+			"type":         "choice",
+			"instructions": "Classify the delivery outcome of this subagent return.",
+			"criteria": map[string]string{
+				"normal_delivery":     "Complete normal delivery",
+				"evidence_incomplete": "Missing required evidence",
+				"empty_return":        "Empty or missing return",
+				"provider_error":      "Upstream model or provider error",
+				"exec_timeout":        "Execution timeout",
+				"refusal":             "Refusal to perform task",
+				"truncated":           "Truncated output",
 			},
 		},
 	}
@@ -162,8 +162,8 @@ func (c *Client) ContractLint(ctx context.Context, in ContractLintInput) Result 
 	questions := make(map[string]any, len(fields))
 	for _, f := range fields {
 		questions[f] = map[string]any{
-			"type":     "noul",
-			"question": "Does the report satisfy contract field " + f + "?",
+			"type":         "noul",
+			"instructions": "Does the report satisfy contract field " + f + "?",
 		}
 	}
 	answers, res := c.callSystemOne(ctx, "contract_lint", in.Payload, questions)
@@ -203,12 +203,12 @@ func (c *Client) ContractLint(ctx context.Context, in ContractLintInput) Result 
 func (c *Client) Disagreement(ctx context.Context, in DisagreementInput) Result {
 	questions := map[string]any{
 		"has_material_disagreement": map[string]any{
-			"type":     "noul",
-			"question": "Do the two review reports have a material disagreement?",
+			"type":         "noul",
+			"instructions": "Do the two review reports have a material disagreement?",
 		},
 		"same_finding_set": map[string]any{
-			"type":     "noul",
-			"question": "Do both reports identify substantially the same finding set?",
+			"type":         "noul",
+			"instructions": "Do both reports identify substantially the same finding set?",
 		},
 	}
 	payload := truncateRunes(in.ReportA) + "\n---\n" + truncateRunes(in.ReportB)
@@ -253,8 +253,8 @@ func (c *Client) GateScan(ctx context.Context, in GateScanInput) Result {
 	questions := make(map[string]any, len(gateIDs))
 	for _, id := range gateIDs {
 		questions[id] = map[string]any{
-			"type":     "noul",
-			"question": "Is gate failure condition " + id + " present?",
+			"type":         "noul",
+			"instructions": "Is gate failure condition " + id + " present?",
 		}
 	}
 	answers, res := c.callSystemOne(ctx, "gate_scan", payload, questions)

@@ -652,22 +652,28 @@ func (s *Store) GetPRWorkflowBySuffix(suffix string) (PRWorkflow, error) {
 
 // PRWorkflowTGUpdate carries optional Telegram Forum Topic identifiers. Only non-nil fields are written.
 type PRWorkflowTGUpdate struct {
-	TGChatID         *int64
-	TGThreadID       *int64
-	TGProgressMsgID  *int64
-	TGDecisionMsgID  *int64
-	TGReportDocMsgID *int64
-	TopicCloseDueMs  *int64
+	TGChatID             *int64
+	TGThreadID           *int64
+	TGProgressMsgID      *int64
+	TGDecisionMsgID      *int64
+	TGReportDocMsgID     *int64
+	TopicCloseDueMs      *int64
+	ExpectedFencingToken *int64
+	ExpectedRev          *int
 }
 
 // UpdatePRWorkflowTG patches only explicitly supplied Telegram identifiers / topic-close deadline.
+// When ExpectedFencingToken / ExpectedRev are supplied, the update is guarded by a matching
+// WHERE clause so a slow stale request can never overwrite a newer generation's identifiers.
 func (s *Store) UpdatePRWorkflowTG(wfID string, u PRWorkflowTGUpdate, nowMs int64) error {
 	if nowMs <= 0 {
 		nowMs = time.Now().UnixMilli()
 	}
 	var (
-		sets []string
-		args []any
+		sets      []string
+		args      []any
+		guards    []string
+		guardArgs []any
 	)
 	appendField := func(col string, val *int64) {
 		if val != nil {
@@ -681,16 +687,44 @@ func (s *Store) UpdatePRWorkflowTG(wfID string, u PRWorkflowTGUpdate, nowMs int6
 	appendField("tg_decision_msg_id", u.TGDecisionMsgID)
 	appendField("tg_report_doc_msg_id", u.TGReportDocMsgID)
 	appendField("topic_close_due_ms", u.TopicCloseDueMs)
+	if u.ExpectedFencingToken != nil {
+		guards = append(guards, "fencing_token = ?")
+		guardArgs = append(guardArgs, *u.ExpectedFencingToken)
+	}
+	if u.ExpectedRev != nil {
+		guards = append(guards, "rev = ?")
+		guardArgs = append(guardArgs, *u.ExpectedRev)
+	}
 	if len(sets) == 0 {
 		return nil
 	}
 	sets = append(sets, "updated_at_ms = ?")
 	args = append(args, nowMs, wfID)
-	res, err := s.writer.Exec(`UPDATE pr_workflows SET `+strings.Join(sets, ", ")+` WHERE workflow_id = ?`, args...)
+	args = append(args, guardArgs...)
+	where := ` WHERE workflow_id = ?`
+	if len(guards) > 0 {
+		where += " AND " + strings.Join(guards, " AND ")
+	}
+	res, err := s.writer.Exec(`UPDATE pr_workflows SET `+strings.Join(sets, ", ")+where, args...)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
+		if u.ExpectedFencingToken != nil || u.ExpectedRev != nil {
+			var curFencing int64
+			var curRev int
+			if err := s.reader.QueryRow(`SELECT fencing_token, rev FROM pr_workflows WHERE workflow_id = ?`, wfID).Scan(&curFencing, &curRev); err != nil {
+				return ErrNotFound
+			}
+			if u.ExpectedFencingToken != nil && curFencing != *u.ExpectedFencingToken {
+				return ErrFencingTokenMismatch
+			}
+			if u.ExpectedRev != nil && curRev != *u.ExpectedRev {
+				return ErrRevMismatch
+			}
+			// Concurrent deletion between the guarded UPDATE and the re-read.
+			return ErrNotFound
+		}
 		return ErrNotFound
 	}
 	return nil
@@ -751,6 +785,11 @@ func (s *Store) UpdatePRWorkflowAuditArtifacts(wfID string, fencingToken int64, 
 		((patch.AuditReportJSON != nil && *patch.AuditReportJSON != cur.AuditReportJSON) ||
 			(patch.GoGateEvidenceJSON != nil && *patch.GoGateEvidenceJSON != cur.GoGateEvidenceJSON)) {
 		sets = append(sets, "rev = rev + 1")
+	}
+	// Any new audit report invalidates a previously uploaded .md document attachment atomically,
+	// even when the re-audit happens to produce a byte-identical report.
+	if patch.AuditReportJSON != nil {
+		sets = append(sets, "tg_report_doc_msg_id = 0")
 	}
 	if patch.AddCostUSDMicros != nil && *patch.AddCostUSDMicros != 0 {
 		sets = append(sets, "cost_usd_micros = cost_usd_micros + ?")

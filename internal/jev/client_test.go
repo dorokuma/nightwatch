@@ -77,9 +77,44 @@ func TestClient_SystemOneWireProtocolEnvelopesAndFrozenThresholds(t *testing.T) 
 		t.Fatalf("expected wire {model,state,questions}, got %+v", seenReq)
 	}
 	qs := seenReq["questions"].(map[string]any)
+	assertInstructionsOnly := func(label string, questions map[string]any) {
+		t.Helper()
+		if len(questions) == 0 {
+			t.Fatalf("%s: expected non-empty questions", label)
+		}
+		for key, raw := range questions {
+			q, ok := raw.(map[string]any)
+			if !ok {
+				t.Fatalf("%s.%s: expected question object, got %T", label, key, raw)
+			}
+			if _, ok := q["question"]; ok {
+				t.Fatalf("%s.%s: System One requires 'instructions', not 'question': %v", label, key, q)
+			}
+			if instr, ok := q["instructions"].(string); !ok || strings.TrimSpace(instr) == "" {
+				t.Fatalf("%s.%s: missing non-empty 'instructions': %v", label, key, q)
+			}
+		}
+	}
+	assertInstructionsOnly("return_triage", qs)
 	sc := qs["states_conclusion"].(map[string]any)
 	if sc["type"] != "noul" {
 		t.Fatalf("expected noul wire type (never bool), got %v", sc["type"])
+	}
+	kind := qs["kind"].(map[string]any)
+	criteria, ok := kind["criteria"].(map[string]any)
+	if !ok {
+		t.Fatalf("kind.criteria must be a JSON object (map[string]any), got %T: %v", kind["criteria"], kind["criteria"])
+	}
+	for _, label := range []string{
+		"normal_delivery", "evidence_incomplete", "empty_return", "provider_error",
+		"exec_timeout", "refusal", "truncated",
+	} {
+		if desc, ok := criteria[label].(string); !ok || strings.TrimSpace(desc) == "" {
+			t.Fatalf("kind.criteria missing description for %q: %v", label, criteria)
+		}
+	}
+	if len(criteria) != 7 {
+		t.Fatalf("kind.criteria must contain exactly 7 labels, got %d: %v", len(criteria), criteria)
 	}
 
 	// 2. GateScan Cloudflare double envelope: 0.88 flagged (>=0.80), 0.50 uncertain (0.35..0.80).
@@ -94,6 +129,7 @@ func TestClient_SystemOneWireProtocolEnvelopesAndFrozenThresholds(t *testing.T) 
 	if len(gs.Uncertain) != 1 || gs.Uncertain[0] != "g4_leftovers_unrecorded" {
 		t.Fatalf("expected g4_leftovers_unrecorded uncertain, got %v", gs.Uncertain)
 	}
+	assertInstructionsOnly("gate_scan", seenReq["questions"].(map[string]any))
 
 	// 3. Out-of-range probability (>1.0) fails closed into Degraded=true.
 	mode = "bad_prob"
@@ -101,6 +137,12 @@ func TestClient_SystemOneWireProtocolEnvelopesAndFrozenThresholds(t *testing.T) 
 	if !bad.Degraded || bad.Verdict != VerdictUncertain {
 		t.Fatalf("expected degraded on probability >1.0, got %+v", bad)
 	}
+	assertInstructionsOnly("disagreement", seenReq["questions"].(map[string]any))
+
+	// 3b. ContractLint also sends 'instructions' for every role field.
+	mode = "cf_double"
+	_ = c.ContractLint(context.Background(), ContractLintInput{Role: "reviewer", Payload: "review report"})
+	assertInstructionsOnly("contract_lint", seenReq["questions"].(map[string]any))
 
 	// 4. 3xx redirect rejected (never followed).
 	mode = "redirect"

@@ -124,9 +124,45 @@ new file mode 100644
 		t.Fatalf("expected multiple NB* items for external feature+UI PR, got %v", items)
 	}
 	joined := strings.Join(items, "\n")
-	for _, want := range []string{"NB1:", "ui/theme.css", "exported symbol"} {
+	for _, want := range []string{"标题属于非修故障类型", "说明文字提及新增特性或重构（adds support for）", "ui/theme.css", "对外功能入口"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("missing %q in non-bugfix items: %v", want, items)
 		}
+	}
+	for _, item := range items {
+		if strings.HasPrefix(item, "NB") {
+			t.Fatalf("non-bugfix items must not embed NB1:/NB: prefixes, got %v", items)
+		}
+	}
+}
+
+func TestDetectNonBugfixItems_UISampleFileNotOccupiedByNonUIFile(t *testing.T) {
+	// A non-UI Go file with CSS-looking '+' lines must not be reported as a UI sample;
+	// uiSampleFile must capture the first actual UI asset encountered.
+	diff := `diff --git a/internal/app/app.go b/internal/app/app.go
+new file mode 100644
+--- /dev/null
++++ b/internal/app/app.go
+@@ -0,0 +1,2 @@
++var css = ".theme"
++var layout = "grid"
+diff --git a/ui/theme.css b/ui/theme.css
+--- a/ui/theme.css
++++ b/ui/theme.css
+@@ -1 +1 @@
+-old
++body { color: #fff; }
+`
+	items := DetectNonBugfixItems(PRDiffSummary{
+		IsExternal:  true,
+		PRTitle:     "fix: styling",
+		UnifiedDiff: diff,
+	})
+	joined := strings.Join(items, "\n")
+	if !strings.Contains(joined, "ui/theme.css") {
+		t.Fatalf("expected ui/theme.css as UI sample, got %v", items)
+	}
+	if strings.Contains(joined, "internal/app/app.go）") {
+		t.Fatalf("non-UI file leaked into UI sample text: %v", items)
 	}
 }

@@ -33,7 +33,7 @@ func (r staticRoleRunner) RunRole(ctx context.Context, req audit.RoleRequest) (a
 	}
 	return audit.RoleResponse{
 		Role:    req.Role,
-		Text:    `{"verdict":"PASS","must_fix":[],"should_fix":[],"non_bugfix":[],"consider_inbox":[]}`,
+		Text:    `{"verdict":"APPROVE","summary":"本次改动已核对，自动化测试通过，建议批准上线。","must_fix":[],"should_fix":[],"non_bugfix":[],"consider_inbox":[]}`,
 		Settled: true,
 	}, nil
 }
@@ -251,8 +251,9 @@ general_thread_id = 777
 		t.Fatalf("expected bad head SHA runErr, got processed=%v err=%v", processed, rErr)
 	}
 	afterErr, _ := st.GetPRWorkflowByID(wfErr.WorkflowID)
-	if afterErr.State != store.PRStateAwaitingTGDecision || !strings.Contains(afterErr.AuditReportJSON, "audit pipeline error") {
-		t.Fatalf("expected Fail-Closed AWAITING_TG_DECISION with MustFix (not immutable FAILED), got state=%s report=%s",
+	if afterErr.State != store.PRStateAwaitingTGDecision || !strings.Contains(afterErr.AuditReportJSON, "审计流程异常（已自动拦截）") ||
+		!strings.Contains(afterErr.AuditReportJSON, "# PR 审计异常报告") {
+		t.Fatalf("expected Fail-Closed AWAITING_TG_DECISION with Chinese MustFix (not immutable FAILED), got state=%s report=%s",
 			afterErr.State, afterErr.AuditReportJSON)
 	}
 

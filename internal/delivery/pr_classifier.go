@@ -145,20 +145,21 @@ func BuildConfirmApproveButton(wfID string, rev int, proposedSemver string, hasW
 	if semver == "" {
 		semver = "patch"
 	}
+	semverZH := prCardSemverZH(semver)
 	act := "pa"
-	label := "🚀 Confirm Approve, Release & Deploy (" + semver + ")"
+	label := "🚀 确认批准并上线发版（" + semverZH + "）"
 	if mergeOnly {
 		act = "pm"
 		if hasWaivers {
-			label = "✅ Confirm Accept Listed & Merge Only"
+			label = "✅ 确认接受上述改动·仅合入"
 		} else {
-			label = "🔀 Confirm Merge Only"
+			label = "🔀 确认仅合并代码"
 		}
 	} else if hasWaivers {
 		act = "pw"
-		label = "✅ Confirm Accept Listed Items & Ship (" + semver + ")"
+		label = "✅ 确认接受上述改动并上线（" + semverZH + "）"
 	}
-	text := "⚠️ <b>Confirm PR decision</b> (rev <code>" + itoa(rev) + "</code>) — tap the prefilled button below to apply."
+	text := "⚠️ <b>请确认你的决定</b>（第 <code>" + itoa(rev) + "</code> 版）——点击下方预填按钮即可执行。"
 	return text, map[string]any{"inline_keyboard": [][]TelegramInlineButton{
 		{{Text: label, CallbackData: EncodeCompactCallback(act, wfID, rev)}},
 	}}
@@ -167,9 +168,9 @@ func BuildConfirmApproveButton(wfID string, rev int, proposedSemver string, hasW
 // BuildConfirmRejectButton converts a natural-language reject intent into a 1-tap
 // confirmation button so free text can never permanently reject a PR by accident.
 func BuildConfirmRejectButton(wfID string, rev int) (string, map[string]any) {
-	text := "⚠️ <b>Confirm PR rejection</b> (rev <code>" + itoa(rev) + "</code>) — tap the prefilled button below to reject this PR."
+	text := "⚠️ <b>请确认拒绝此 PR</b>（第 <code>" + itoa(rev) + "</code> 版）——点击下方按钮后才会正式拒绝。"
 	return text, map[string]any{"inline_keyboard": [][]TelegramInlineButton{
-		{{Text: "❌ Confirm Reject PR", CallbackData: EncodeCompactCallback("px", wfID, rev)}},
+		{{Text: "❌ 确认拒绝此 PR", CallbackData: EncodeCompactCallback("px", wfID, rev)}},
 	}}
 }
 
