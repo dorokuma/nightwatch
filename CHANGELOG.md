@@ -2,6 +2,12 @@
 
 All notable changes to `nightwatch` are documented in this file.
 
+## [0.3.1] - 2027-01-02
+
+### Fixed
+- **Telegram Native Looping `.mp4` Storyboard Animation (`internal/visual`, `internal/sandbox`, `internal/audit`, `internal/daemon`)**: Upgraded schematic interaction animations from `0.45 fps` low-framerate `.gif` streams to Telegram-native silent H.264 `yuv420p` constant-framerate (`12 fps` CFR, `baseline` profile `3.1`, `+faststart`, even-dimension `scale=trunc(iw/2)*2:trunc(ih/2)*2`) looping `.mp4` (`storyboard-interaction-01.mp4`), with automatic in-sandbox fallback (removing any partial `/tmp/nw-preview/interaction.mp4`) to `10 fps` constant-framerate looping `.gif` when `ffmpeg` lacks `libx264`. Extended `Runner.ExecWithOutputDir` harvesting, `ValidateArtifactFilename`, shared ISO/IEC 14496-12 `FileTypeBox` (`ftyp`) header integrity verification (`IsValidMP4Header`), `CollectSafeMedia`, 4-slot audit visual budgeting, and `sendPRVisualArtifacts` to support `.mp4` animation artifacts end-to-end under the 8 MiB `MaxAnimationBytes` (`MaxGIFBytes`) cap.
+- **Explicit Multipart MIME `Content-Type` for Telegram Forum Uploads (`internal/delivery`)**: Replaced `multipart.Writer.CreateFormFile` (which hardcodes `Content-Type: application/octet-stream`) in `sendMultipartInThread` with fail-closed pre-rate-limit ASCII control-character filename rejection plus Go standard library `multipart.FileContentDisposition` + `net/textproto.MIMEHeader` + `mw.CreatePart` so Forum Topic uploads declare exact MIME types (`video/mp4`, `image/gif`, `image/png`, `image/jpeg`, `text/markdown; charset=utf-8`, falling back to `application/octet-stream`).
+
 ## [0.3.0] - 2027-01-02
 
 ### Added

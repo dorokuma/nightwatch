@@ -8,6 +8,7 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"path/filepath"
 	"strconv"
@@ -93,9 +94,35 @@ func (t *TelegramChannel) SendPhotoInThread(ctx context.Context, chatID string, 
 	return t.sendMultipartInThread(ctx, "sendPhoto", "photo", chatID, threadID, filename, data, caption, silent)
 }
 
-// SendAnimationInThread uploads a GIF animation into a Forum Topic via sendAnimation.
+// SendAnimationInThread uploads a silent MP4 or GIF animation into a Forum Topic via sendAnimation.
 func (t *TelegramChannel) SendAnimationInThread(ctx context.Context, chatID string, threadID int64, filename string, data []byte, caption string, silent bool) (int64, error) {
 	return t.sendMultipartInThread(ctx, "sendAnimation", "animation", chatID, threadID, filename, data, caption, silent)
+}
+
+func hasASCIIControl(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if b := s[i]; b < 0x20 || b == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func attachmentMIMEContentType(filename string) string {
+	switch strings.ToLower(filepath.Ext(filename)) {
+	case ".mp4":
+		return "video/mp4"
+	case ".gif":
+		return "image/gif"
+	case ".png":
+		return "image/png"
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".md":
+		return "text/markdown; charset=utf-8"
+	default:
+		return "application/octet-stream"
+	}
 }
 
 // sendMultipartInThread uploads one multipart file field to the given Telegram Bot API method.
@@ -103,11 +130,14 @@ func (t *TelegramChannel) sendMultipartInThread(ctx context.Context, method, fie
 	if chatID == "" {
 		chatID = t.ChatID
 	}
+	if hasASCIIControl(filename) {
+		return 0, fmt.Errorf("invalid attachment filename %q (ASCII control character rejected)", filename)
+	}
 	rawName := strings.TrimSpace(filename)
 	cleanName := filepath.Base(rawName)
 	if rawName == "" || rawName == "." || rawName == ".." || cleanName == "." ||
 		cleanName == string(filepath.Separator) || strings.Contains(rawName, "..") ||
-		strings.ContainsAny(rawName, "/\\\x00") {
+		strings.ContainsAny(rawName, `/\`) {
 		return 0, fmt.Errorf("invalid attachment filename %q (path traversal rejected)", filename)
 	}
 	if err := t.waitForSendSlot(ctx); err != nil {
@@ -125,7 +155,10 @@ func (t *TelegramChannel) sendMultipartInThread(ctx context.Context, method, fie
 	if silent {
 		_ = mw.WriteField("disable_notification", "true")
 	}
-	part, err := mw.CreateFormFile(fieldName, cleanName)
+	partHeader := make(textproto.MIMEHeader)
+	partHeader.Set("Content-Disposition", multipart.FileContentDisposition(fieldName, cleanName))
+	partHeader.Set("Content-Type", attachmentMIMEContentType(cleanName))
+	part, err := mw.CreatePart(partHeader)
 	if err != nil {
 		return 0, err
 	}

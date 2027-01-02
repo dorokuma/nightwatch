@@ -136,9 +136,9 @@ func (f githubPRBodyFetcher) FetchPRBody(ctx context.Context, repo config.RepoTa
 // 4-slot budget order:
 //  1. preview_cmd real-device capture (trusted host command; >=4 short-circuits);
 //  2. author-provided PR description images/GIFs (only when <4 slots used);
-//  3. schematic before/after PNG + looping interaction.gif when no trusted preview exists and
+//  3. schematic before/after PNG + looping interaction.mp4 (or .gif fallback) when no trusted preview exists and
 //     either no author screenshots exist OR the PR is external (anti-masking; external author
-//     images cap at 1 so the PNG+GIF storyboard pair is never truncated);
+//     images cap at 1 so the PNG+animation storyboard pair is never truncated);
 //  4. real SVG icon diff rendering filling only remaining slots.
 //
 // Every failure degrades to a Markdown note and NEVER blocks the audit or pollutes MustFix.
@@ -252,7 +252,7 @@ func (o *Orchestrator) buildVisualArtifacts(ctx context.Context, wf store.PRWork
 		planned = append(planned, storyboardArts...)
 	}
 
-	// Priority 4: real SVG icon diff rendering fills only remaining slots so storyboard GIFs are never cut off.
+	// Priority 4: real SVG icon diff rendering fills only remaining slots so storyboard animations are never cut off.
 	if remaining := maxVisualArtifactsPerAudit - len(planned); remaining > 0 {
 		baseSHA := strings.TrimSpace(wf.BaseSHA)
 		if baseSHA == "" && strings.TrimSpace(wf.BaseBranch) != "" {

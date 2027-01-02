@@ -483,7 +483,7 @@ func (s *Supervisor) sendPRVisualArtifacts(ctx context.Context, tc *delivery.Tel
 			continue
 		}
 		limit := int64(visual.MaxPhotoBytes)
-		if strings.HasSuffix(strings.ToLower(art.Filename), ".gif") {
+		if lower := strings.ToLower(art.Filename); strings.HasSuffix(lower, ".gif") || strings.HasSuffix(lower, ".mp4") {
 			limit = visual.MaxGIFBytes
 		}
 		if info.Size() <= 0 || info.Size() > limit {
@@ -564,6 +564,8 @@ func visualMediaMagicOK(data []byte, filename string) bool {
 		return len(data) >= 6 && (string(data[:6]) == "GIF87a" || string(data[:6]) == "GIF89a")
 	case ".jpg":
 		return len(data) >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF
+	case ".mp4":
+		return visual.IsValidMP4Header(data)
 	default:
 		return false
 	}

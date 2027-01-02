@@ -318,12 +318,17 @@ func TestSandbox_FontsMountAndExecWithOutputDirIsolation(t *testing.T) {
 		t.Skipf("real bwrap unavailable: %v", err)
 	}
 	pngHeader := `\x89PNG\r\n\x1a\n`
+	mp4Header := `\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2`
 	cmd := []string{"/bin/sh", "-c", `
 set -e
 printf '%s|%s|%d' "$NIGHTWATCH_PREVIEW_DIR" "$XDG_CACHE_HOME" "$([ ! -e /out ] && echo 1 || echo 0)"
 printf '` + pngHeader + `body' > "$NIGHTWATCH_PREVIEW_DIR/keep.png"
-echo secret > "$NIGHTWATCH_PREVIEW_DIR/ignore.txt"
+printf '` + mp4Header + `mdat' > "$NIGHTWATCH_PREVIEW_DIR/keep.mp4"
+echo plain > "$NIGHTWATCH_PREVIEW_DIR/ignore.txt"
 ln -s "$NIGHTWATCH_PREVIEW_DIR/keep.png" "$NIGHTWATCH_PREVIEW_DIR/symlink.png"
+ln -s "$NIGHTWATCH_PREVIEW_DIR/keep.mp4" "$NIGHTWATCH_PREVIEW_DIR/symlink.mp4"
+: > "$NIGHTWATCH_PREVIEW_DIR/empty.mp4"
+dd if=/dev/zero of="$NIGHTWATCH_PREVIEW_DIR/oversize.mp4" bs=1 count=0 seek=8388609 2>/dev/null || true
 `}
 	res1, out1, err := runner.ExecWithOutputDir(context.Background(), st, "/work", cmd, nil, 30*time.Second)
 	if out1 != "" {
@@ -335,12 +340,15 @@ ln -s "$NIGHTWATCH_PREVIEW_DIR/keep.png" "$NIGHTWATCH_PREVIEW_DIR/symlink.png"
 	if strings.TrimSpace(res1.Stdout) != "/tmp/nw-preview|/tmp/xdg|1" {
 		t.Fatalf("expected NIGHTWATCH_PREVIEW_DIR=/tmp/nw-preview, XDG_CACHE_HOME=/tmp/xdg, no /out; got %q", res1.Stdout)
 	}
-	if _, err := os.Stat(filepath.Join(out1, "keep.png")); err != nil {
-		t.Fatalf("expected regular .png harvested into out1: %v", err)
+	for _, kept := range []string{"keep.png", "keep.mp4"} {
+		info, statErr := os.Lstat(filepath.Join(out1, kept))
+		if statErr != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+			t.Fatalf("expected regular non-symlink %s harvested into out1: info=%+v err=%v", kept, info, statErr)
+		}
 	}
-	for _, blocked := range []string{"ignore.txt", "symlink.png"} {
+	for _, blocked := range []string{"ignore.txt", "symlink.png", "symlink.mp4", "empty.mp4", "oversize.mp4"} {
 		if _, err := os.Lstat(filepath.Join(out1, blocked)); !os.IsNotExist(err) {
-			t.Fatalf("non-media or symlink %s must never be copied to host outDir (err=%v)", blocked, err)
+			t.Fatalf("non-media, symlink, empty, or >8MiB %s must never be copied to host outDir (err=%v)", blocked, err)
 		}
 	}
 	if entries, _ := os.ReadDir(st.Out); len(entries) != 0 {

@@ -1953,6 +1953,100 @@ func TestPRControlPlane_VisualArtifactsSentOnceAndCardSummary(t *testing.T) {
 	}
 }
 
+func TestPRControlPlane_MP4AnimationArtifactDeliveryMIMEAndIdempotency(t *testing.T) {
+	sup, st, rec, cfg := newPRRecordedSupervisorWithConfig(t)
+	ctx := context.Background()
+	wf, _, err := st.UpsertPRWorkflow(store.PRWorkflow{
+		WorkflowID: "prw-vismp41111111111", RepoID: "repo-1", PRNumber: 193, PRHeadSHA: "sha-mp4-193",
+		TGChatID: -100, TGThreadID: 4242, State: store.PRStateAwaitingTGDecision,
+	}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := cfg.PRVisualsGenDirFor(wf.WorkflowID, wf.FencingToken)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// 5.5 MiB valid ISO BMFF ftyp .mp4 (> 5 MiB MaxPhotoBytes, <= 8 MiB MaxGIFBytes; 32-byte ftyp box = 0x20).
+	mp4Data := append([]byte("\x00\x00\x00\x20ftypisom\x00\x00\x02\x00isomiso2avc1mp41"), bytes.Repeat([]byte{0x00}, 5500*1024)...)
+	mp4Sum := sha256.Sum256(mp4Data)
+	mp4SHA := hex.EncodeToString(mp4Sum[:])
+	if err := os.WriteFile(filepath.Join(dir, "storyboard-interaction-01.mp4"), mp4Data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Invalid MP4 header (boxSize=4 < 8) must be rejected by visualMediaMagicOK -> visual.IsValidMP4Header.
+	badMP4 := []byte("\x00\x00\x00\x04ftypisom0000")
+	if err := os.WriteFile(filepath.Join(dir, "preview-01.mp4"), badMP4, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	report := fmt.Sprintf(`{"markdown_report":%s,"visual_artifacts":[`+
+		`{"kind":"animation","filename":"storyboard-interaction-01.mp4","caption":"交互演示动图","source":"storyboard","sha256":%q,"bytes":%d},`+
+		`{"kind":"animation","filename":"preview-01.mp4","caption":"损坏动图","source":"preview_cmd","bytes":%d}]}`,
+		mustJSONString("# MP4 报告\n"+strings.Repeat("审计正文\n", 50)), mp4SHA, len(mp4Data), len(badMP4))
+	if err := st.UpdatePRWorkflowAuditArtifacts(wf.WorkflowID, wf.FencingToken, store.PRWorkflowAuditPatch{
+		AuditReportJSON: &report,
+	}, 0); err != nil {
+		t.Fatal(err)
+	}
+	decID := int64(101)
+	if err := st.UpdatePRWorkflowTG(wf.WorkflowID, store.PRWorkflowTGUpdate{TGDecisionMsgID: &decID}, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate first sendDocument failing so TGReportDocMsgID remains 0 across the retry boundary.
+	rec.setOnSendDocument(func(_ map[string]any, callIndex int) (string, bool) {
+		if callIndex == 1 {
+			return "not-json-500-simulated", true
+		}
+		return `{"ok":true,"result":{"message_id":960}}`, true
+	})
+
+	rec.reset()
+	sup.SendCurrentPRCardForTest(ctx, wf.WorkflowID, wf.TGThreadID)
+	methods1, payloads1, bodies1 := rec.snapshotWithBodies()
+	if got := callCount(methods1, "sendAnimation"); got != 1 {
+		t.Fatalf("expected valid 5.5 MiB .mp4 sent once and bad boxSize .mp4 skipped, sendAnimation=%d calls=%v", got, methods1)
+	}
+	var cardText string
+	for i, m := range methods1 {
+		if m == "editMessageText" {
+			if txt, ok := payloads1[i]["text"].(string); ok {
+				cardText = txt
+			}
+		}
+		if m == "sendAnimation" {
+			if !strings.Contains(bodies1[i], `name="animation"`) ||
+				!strings.Contains(bodies1[i], `filename="storyboard-interaction-01.mp4"`) ||
+				!strings.Contains(bodies1[i], "Content-Type: video/mp4") {
+				t.Fatalf("sendAnimation MP4 multipart headers mismatch: %s", bodies1[i][:min(len(bodies1[i]), 500)])
+			}
+		}
+	}
+	if !strings.Contains(cardText, "已附 1 份交互示意图与演示动图，详见下方") {
+		t.Fatalf("decision card missing MP4 storyboard animation summary: %q", cardText)
+	}
+	markerPath := filepath.Join(dir, ".sent-"+mp4SHA)
+	if info, mErr := os.Lstat(markerPath); mErr != nil || !info.Mode().IsRegular() {
+		t.Fatalf("expected .sent-<sha256> idempotency marker at %s: info=%+v err=%v", markerPath, info, mErr)
+	}
+
+	// Retry sendCurrentPRCard: .sent-<sha256> marker must skip re-uploading the .mp4 while sendDocument succeeds.
+	sup.SendCurrentPRCardForTest(ctx, wf.WorkflowID, wf.TGThreadID)
+	methods2, _, bodies2 := rec.snapshotWithBodies()
+	if got := callCount(methods2, "sendAnimation"); got != 1 {
+		t.Fatalf("retry must NOT resend already-sent .mp4 animation, total sendAnimation=%d calls=%v", got, methods2)
+	}
+	for i, m := range methods2 {
+		if m == "sendDocument" && !strings.Contains(bodies2[i], "Content-Type: text/markdown; charset=utf-8") {
+			t.Fatalf("sendDocument .md upload missing explicit text/markdown Content-Type: %s", bodies2[i][:min(len(bodies2[i]), 500)])
+		}
+	}
+	after, _ := st.GetPRWorkflowByID(wf.WorkflowID)
+	if after.TGReportDocMsgID != 960 {
+		t.Fatalf("expected retry to persist TGReportDocMsgID=960, got %d", after.TGReportDocMsgID)
+	}
+}
+
 func TestPRControlPlane_ConcurrentPBSemverBumpDoesNotResendReportOrVisuals(t *testing.T) {
 	sup, st, rec, _ := newPRRecordedSupervisorWithConfig(t)
 	ctx := context.Background()

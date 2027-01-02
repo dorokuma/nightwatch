@@ -1,6 +1,7 @@
 package delivery_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -907,5 +908,191 @@ func TestTelegramChannel_MediaCaptionPlainTextAnd1000RuneClamp(t *testing.T) {
 		if !strings.Contains(u.caption, `<a href="https://evil.example">钓鱼</a>&raw<tag.svg`) {
 			t.Fatalf("upload %d (%s) plain-text caption prefix altered: %q", i, u.method, u.caption[:80])
 		}
+	}
+}
+
+func TestTelegramChannel_MultipartExplicitMIMEContentTypes(t *testing.T) {
+	type capturedPart struct {
+		method      string
+		field       string
+		filename    string
+		contentType string
+		rawBody     string
+	}
+	var (
+		mu           sync.Mutex
+		httpRequests int
+		parts        []capturedPart
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		httpRequests++
+		mu.Unlock()
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(raw))
+		if err := r.ParseMultipartForm(2 << 20); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		method := strings.TrimPrefix(r.URL.Path, "/botTEST/")
+		field := "document"
+		switch method {
+		case "sendAnimation":
+			field = "animation"
+		case "sendPhoto":
+			field = "photo"
+		}
+		f, hdr, err := r.FormFile(field)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		_ = f.Close()
+		mu.Lock()
+		parts = append(parts, capturedPart{
+			method:      method,
+			field:       field,
+			filename:    hdr.Filename,
+			contentType: hdr.Header.Get("Content-Type"),
+			rawBody:     string(raw),
+		})
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":404}}`))
+	}))
+	defer srv.Close()
+
+	ch := &delivery.TelegramChannel{BotToken: "TEST", APIBaseURL: srv.URL}
+	ctx := context.Background()
+	cases := []struct {
+		send     func(filename string) (int64, error)
+		method   string
+		field    string
+		filename string
+		wantMIME string
+	}{
+		{
+			send: func(fn string) (int64, error) {
+				return ch.SendAnimationInThread(ctx, "-100", 777, fn, []byte("\x00\x00\x00\x14ftypisom\x00\x00\x02\x00isom\x00\x00\x00\x08mdat"), "mp4", true)
+			},
+			method:   "sendAnimation",
+			field:    "animation",
+			filename: "storyboard-interaction-01.mp4",
+			wantMIME: "video/mp4",
+		},
+		{
+			send: func(fn string) (int64, error) {
+				return ch.SendAnimationInThread(ctx, "-100", 777, fn, []byte("GIF89a"), "gif", true)
+			},
+			method:   "sendAnimation",
+			field:    "animation",
+			filename: "storyboard-interaction-01.gif",
+			wantMIME: "image/gif",
+		},
+		{
+			send: func(fn string) (int64, error) {
+				return ch.SendPhotoInThread(ctx, "-100", 777, fn, []byte("\x89PNG\r\n\x1a\n"), "png", true)
+			},
+			method:   "sendPhoto",
+			field:    "photo",
+			filename: `a"b.png`,
+			wantMIME: "image/png",
+		},
+		{
+			send: func(fn string) (int64, error) {
+				return ch.SendPhotoInThread(ctx, "-100", 777, fn, []byte{0xFF, 0xD8, 0xFF}, "jpg", true)
+			},
+			method:   "sendPhoto",
+			field:    "photo",
+			filename: "author-01.jpeg",
+			wantMIME: "image/jpeg",
+		},
+		{
+			send: func(fn string) (int64, error) {
+				return ch.SendDocumentInThread(ctx, "-100", 777, fn, []byte("# Audit"), "md", true)
+			},
+			method:   "sendDocument",
+			field:    "document",
+			filename: "audit.md",
+			wantMIME: "text/markdown; charset=utf-8",
+		},
+		{
+			send: func(fn string) (int64, error) {
+				return ch.SendDocumentInThread(ctx, "-100", 777, fn, []byte("BIN"), "bin", true)
+			},
+			method:   "sendDocument",
+			field:    "document",
+			filename: `raw"quote.bin`,
+			wantMIME: "application/octet-stream",
+		},
+	}
+	for i, tc := range cases {
+		msgID, err := tc.send(tc.filename)
+		if err != nil || msgID != 404 {
+			t.Fatalf("case %d (%s) upload failed: msgID=%d err=%v", i, tc.filename, msgID, err)
+		}
+	}
+	mu.Lock()
+	gotParts := append([]capturedPart(nil), parts...)
+	hitsBeforeBad := httpRequests
+	mu.Unlock()
+	if len(gotParts) != len(cases) {
+		t.Fatalf("expected %d uploaded parts, got %d", len(cases), len(gotParts))
+	}
+	for i, tc := range cases {
+		got := gotParts[i]
+		if got.method != tc.method || got.field != tc.field || got.filename != tc.filename {
+			t.Fatalf("case %d part routing/filename = %+v, want method=%s field=%s filename=%s",
+				i, got, tc.method, tc.field, tc.filename)
+		}
+		if got.contentType != tc.wantMIME || !strings.Contains(got.rawBody, "Content-Type: "+tc.wantMIME) {
+			t.Fatalf("case %d (%s) part Content-Type = %q, want %q (raw headers=%q)",
+				i, tc.filename, got.contentType, tc.wantMIME, got.rawBody)
+		}
+	}
+
+	// Oracle SF-1 probes: any ASCII control character (< 0x20 or 0x7f, including CRLF header-smuggling
+	// and DEL) must fail closed BEFORE consuming a rate-limit slot or issuing any HTTP request, while
+	// a legal double-quote filename (a"b.png) still succeeds in the single rate-limit slot.
+	rateSleeps := 0
+	slotCh := &delivery.TelegramChannel{
+		BotToken:         "TEST",
+		APIBaseURL:       srv.URL,
+		MaxMsgsPerMinute: 1,
+		SleepFn: func(context.Context, time.Duration) error {
+			rateSleeps++
+			return fmt.Errorf("unexpected rate-limit slot consumption")
+		},
+	}
+	for _, badFilename := range []string{
+		"pr-42-\r\naudit.md",
+		"bad\"\r\nContent-Type: text/html\r\n\r\nsmuggled.md",
+		"pr-42-\x7faudit.md",
+		"pr-42-audit.md\r\n",
+	} {
+		if _, err := slotCh.SendDocumentInThread(ctx, "-100", 777, badFilename, []byte("# Audit"), "md", true); err == nil || !strings.Contains(err.Error(), "invalid attachment filename") {
+			t.Fatalf("control-char filename %q must fail closed with invalid attachment filename, got err=%v", badFilename, err)
+		}
+	}
+	mu.Lock()
+	hitsAfterBad := httpRequests
+	mu.Unlock()
+	if hitsAfterBad != hitsBeforeBad {
+		t.Fatalf("rejected control-char filenames must emit 0 HTTP requests, delta=%d", hitsAfterBad-hitsBeforeBad)
+	}
+	if msgID, err := slotCh.SendPhotoInThread(ctx, "-100", 777, `a"b.png`, []byte("\x89PNG\r\n\x1a\n"), "quoted", true); err != nil || msgID != 404 {
+		t.Fatalf("legal quoted filename on 1-slot channel failed (slot consumed by rejected call? sleeps=%d): msgID=%d err=%v", rateSleeps, msgID, err)
+	}
+	if rateSleeps != 0 {
+		t.Fatalf("rejected filenames must consume 0 send slots, got rateSleeps=%d", rateSleeps)
+	}
+	mu.Lock()
+	lastPart := parts[len(parts)-1]
+	mu.Unlock()
+	if lastPart.filename != `a"b.png` || lastPart.contentType != "image/png" {
+		t.Fatalf("quoted filename round-trip mismatch: %+v", lastPart)
 	}
 }
