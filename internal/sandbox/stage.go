@@ -3,6 +3,8 @@ package sandbox
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -25,6 +27,7 @@ type Stage struct {
 	RoleBin    string
 	Gomodcache string
 	Run        string
+	Out        string
 	UID        int
 	GID        int
 	Tools      map[string]bool
@@ -46,6 +49,9 @@ type StageOptions struct {
 	ExecutablePath string
 	// AllowedTools restricts staging to a configured whitelist (failure if requested tool absent).
 	AllowedTools []string
+	// NoTools skips staging host binaries entirely (used by visual rendering stages that
+	// only need the read-only OS toolchain already mounted by bwrap).
+	NoTools bool
 }
 
 // AllStageableTools enumerates the single-file host tool whitelist.
@@ -125,10 +131,29 @@ func (r *Runner) prepareStage(opts StageOptions) (*Stage, func(), error) {
 	st.Work = filepath.Join(root, "work")
 	st.Gomodcache = filepath.Join(root, "gomodcache")
 	st.Run = filepath.Join(root, "run")
-
-	if err := stageToolsIntoDir(st.Bin, opts.Tools, opts, st.Tools, false); err != nil {
+	st.Out = filepath.Join(root, "out")
+	// Dedicated 0700 output directory owned by this stage's ephemeral UID so only
+	// ExecWithOutputDir can bind it writable at /out; Runner.Exec never mounts it.
+	if err := os.MkdirAll(st.Out, 0o700); err != nil {
 		cleanup()
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("create stage out: %w", err)
+	}
+	if err := os.Chmod(st.Out, 0o700); err != nil {
+		cleanup()
+		return nil, nil, fmt.Errorf("chmod stage out: %w", err)
+	}
+	if os.Geteuid() == 0 {
+		if err := os.Chown(st.Out, stageUID, stageGID); err != nil {
+			cleanup()
+			return nil, nil, fmt.Errorf("chown stage out: %w", err)
+		}
+	}
+
+	if !opts.NoTools {
+		if err := stageToolsIntoDir(st.Bin, opts.Tools, opts, st.Tools, false); err != nil {
+			cleanup()
+			return nil, nil, err
+		}
 	}
 
 	if opts.CopyWorktree {
@@ -721,6 +746,12 @@ func stageMinimalGitFromWorktreeFile(gitFile, dstGitDir string, chownUID, chownG
 
 // BwrapArgs composes the full bwrap argv for this staged execution.
 func (st *Stage) BwrapArgs(cfg config.SandboxConfig, workdir string, command []string) []string {
+	return st.bwrapArgsWithExtra(cfg, workdir, command, nil)
+}
+
+// bwrapArgsWithExtra composes BwrapArgs plus optional extra mount arguments inserted before
+// --chdir. Runner.Exec passes nil so no writable host directory is ever mounted by default.
+func (st *Stage) bwrapArgsWithExtra(cfg config.SandboxConfig, workdir string, command []string, extraMounts []string) []string {
 	args := MandatoryArgs(cfg)
 	// Mount /work via --overlay-src + --tmp-overlay so /work lives on its own overlayfs
 	// superblock distinct from host-backed --ro-bind mounts (/opt/bin, /tmp/gomodcache).
@@ -736,6 +767,7 @@ func (st *Stage) BwrapArgs(cfg config.SandboxConfig, workdir string, command []s
 		"--tmpfs", "/tmp/home",
 		"--tmpfs", "/tmp/xdg",
 	)
+	args = append(args, extraMounts...)
 	// Optional restrictive ro-binds from config (never forbidden host paths).
 	for _, extra := range cfg.ROBindPaths {
 		host, guest, ok := strings.Cut(extra, ":")
@@ -753,6 +785,105 @@ func (st *Stage) BwrapArgs(cfg config.SandboxConfig, workdir string, command []s
 	args = append(args, "--chdir", workdir, "--")
 	args = append(args, command...)
 	return args
+}
+
+// ExecWithOutputDir executes a command inside the non-root hardened bwrap sandbox with
+// NIGHTWATCH_PREVIEW_DIR=/tmp/nw-preview (inside the --size bounded sandbox tmpfs) and
+// XDG_CACHE_HOME=/tmp/xdg. A trusted wrapper enforces ulimit -f 16384 and harvests at most 8
+// regular non-symlink .png/.gif files (<= 8 MiB each) from /tmp/nw-preview into a random hidden
+// mount (/run/nw-out-<rand>) after the command exits. It returns the host path of outDir.
+func (r *Runner) ExecWithOutputDir(ctx context.Context, st *Stage, workdir string, command []string, extraEnv []string, timeout time.Duration) (ExecResult, string, error) {
+	if st == nil || strings.TrimSpace(st.Root) == "" {
+		return ExecResult{}, "", errors.New("stage is required for ExecWithOutputDir")
+	}
+	if len(command) == 0 {
+		return ExecResult{}, "", errors.New("command is required for ExecWithOutputDir")
+	}
+	if err := CheckAvailability(r.Cfg); err != nil {
+		return ExecResult{}, "", err
+	}
+	if ctx.Err() != nil {
+		return ExecResult{}, "", ctx.Err()
+	}
+	outDir, err := os.MkdirTemp(st.Root, "out-")
+	if err != nil {
+		return ExecResult{}, "", fmt.Errorf("create output dir: %w", err)
+	}
+	if err := os.Chmod(outDir, 0o700); err != nil {
+		_ = os.RemoveAll(outDir)
+		return ExecResult{}, "", err
+	}
+	if os.Geteuid() == 0 {
+		if err := os.Chown(outDir, st.UID, st.GID); err != nil {
+			_ = os.RemoveAll(outDir)
+			return ExecResult{}, "", err
+		}
+	}
+	var randBytes [8]byte
+	if _, err := rand.Read(randBytes[:]); err != nil {
+		_ = os.RemoveAll(outDir)
+		return ExecResult{}, "", fmt.Errorf("generate output mount nonce: %w", err)
+	}
+	guestOutDir := "/run/nw-out-" + hex.EncodeToString(randBytes[:])
+
+	parentCtx := ctx
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	env := CleanEnv(st.Tools["herdr-app"])
+	env = append(env, "NIGHTWATCH_PREVIEW_DIR=/tmp/nw-preview", "XDG_CACHE_HOME=/tmp/xdg")
+	env = append(env, extraEnv...)
+	wrapper := fmt.Sprintf(`dst=%s
+ulimit -f 16384
+mkdir -p /tmp/nw-preview
+"$@"
+rc=$?
+find "$dst" -mindepth 1 -delete 2>/dev/null || true
+find /tmp/nw-preview -mindepth 1 -maxdepth 1 -type f -size +0c -size -8388609c \( -iname '*.png' -o -iname '*.gif' \) ! -name "$(printf '*\n*')" |
+  LC_ALL=C sort | head -n 8 | while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    cp -P -- "$f" "$dst/" 2>/dev/null || true
+  done
+exit "$rc"
+`, guestOutDir)
+	inner := append([]string{"env"}, env...)
+	inner = append(inner, "/bin/sh", "-c", wrapper, "nw-preview-wrap")
+	inner = append(inner, command...)
+	mounts := []string{"--bind", outDir, guestOutDir}
+	argv, err := ResolveCommandForUID(r.Cfg, st.bwrapArgsWithExtra(r.Cfg, workdir, inner, mounts), st.UID, st.GID)
+	if err != nil {
+		_ = os.RemoveAll(outDir)
+		return ExecResult{}, "", err
+	}
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	start := time.Now()
+	out, err := cmd.CombinedOutput()
+	res := ExecResult{
+		Stdout:     string(out),
+		ExitCode:   0,
+		DurationMs: time.Since(start).Milliseconds(),
+	}
+	if parentCtx.Err() != nil {
+		res.ExitCode = -1
+		res.Stderr = parentCtx.Err().Error()
+		return res, outDir, parentCtx.Err()
+	}
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			res.ExitCode = exitErr.ExitCode()
+		} else {
+			res.ExitCode = -1
+			res.Stderr = err.Error()
+		}
+	}
+	if ctx.Err() == context.DeadlineExceeded {
+		res.TimedOut = true
+	}
+	return res, outDir, nil
 }
 
 // Exec executes a command inside the non-root hardened bwrap sandbox over this Stage.

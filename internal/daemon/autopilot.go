@@ -513,6 +513,7 @@ func (s *Supervisor) RunMaintenance(ctx context.Context) error {
 		_ = s.ReconcileReleaseWorktreeOrphans(ctx, repo)
 	}
 	_ = s.PruneOldDeploySnapshots(5)
+	s.cleanupPRVisuals(ctx)
 	return s.store.RunMaintenance(nowMs)
 }
 

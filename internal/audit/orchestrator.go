@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,12 +21,19 @@ import (
 	"github.com/dorokuma/nightwatch/internal/policy"
 	"github.com/dorokuma/nightwatch/internal/sandbox"
 	"github.com/dorokuma/nightwatch/internal/store"
+	"github.com/dorokuma/nightwatch/internal/visual"
 	"github.com/dorokuma/nightwatch/internal/worktree"
 )
 
 // sandboxStagePreparer is the narrow seam used by Orchestrator.prepareStage.
 type sandboxStagePreparer interface {
 	PrepareWorktreeStage(sourceDir string, tools []string, opts sandbox.StageOptions) (*sandbox.Stage, func(), error)
+}
+
+// PRBodyFetcher is the narrow seam used to fetch a PR description body via the read-only
+// GitHub API. Failures always degrade silently and never block the audit.
+type PRBodyFetcher interface {
+	FetchPRBody(ctx context.Context, repo config.RepoTargetConfig, prNumber int, readToken string) (string, error)
 }
 
 // Orchestrator executes the deterministic Go evidence plane + sandboxed multi-role audit.
@@ -43,6 +51,10 @@ type Orchestrator struct {
 	UpstreamBaseURL string
 	// UpstreamKey is the host-only upstream key injected by HostLLMProxy.
 	UpstreamKey string
+	// PRBodyFetcher overrides the default read-only GitHub PR body fetcher (tests).
+	PRBodyFetcher PRBodyFetcher
+	// VisualHTTPClient overrides the proxy-fallback HTTP client used for author media (tests).
+	VisualHTTPClient *http.Client
 	// stagePreparer is a test-only seam for injecting deterministic Stage 3 preparation failures.
 	stagePreparer sandboxStagePreparer
 }
@@ -62,23 +74,26 @@ type GoGateEvidence struct {
 
 // AuditReport is the merged multi-role + deterministic report persisted as AuditReportJSON.
 type AuditReport struct {
-	Tier              string       `json:"tier"`
-	Summary           string       `json:"summary,omitempty"`
-	ProposedSemver    string       `json:"proposed_semver,omitempty"`
-	MustFix           []string     `json:"must_fix"`
-	ShouldFix         []string     `json:"should_fix"`
-	NonBugfix         []string     `json:"non_bugfix"`
-	ConsiderInbox     []string     `json:"consider_inbox"`
-	ProtectedPathsHit []string     `json:"protected_paths_hit,omitempty"`
-	GoEvidenceSummary string       `json:"go_evidence_summary"`
-	ReviewerVerdict   string       `json:"reviewer_verdict"`
-	OracleVerdict     string       `json:"oracle_verdict"`
-	ReviewerSummary   string       `json:"reviewer_summary,omitempty"`
-	OracleSummary     string       `json:"oracle_summary,omitempty"`
-	ReviewerDetails   string       `json:"reviewer_details,omitempty"`
-	OracleDetails     string       `json:"oracle_details,omitempty"`
-	JevChecks         []jev.Result `json:"jev_checks,omitempty"`
-	MarkdownReport    string       `json:"markdown_report"`
+	Tier              string             `json:"tier"`
+	Summary           string             `json:"summary,omitempty"`
+	ProposedSemver    string             `json:"proposed_semver,omitempty"`
+	MustFix           []string           `json:"must_fix"`
+	ShouldFix         []string           `json:"should_fix"`
+	NonBugfix         []string           `json:"non_bugfix"`
+	ConsiderInbox     []string           `json:"consider_inbox"`
+	ProtectedPathsHit []string           `json:"protected_paths_hit,omitempty"`
+	GoEvidenceSummary string             `json:"go_evidence_summary"`
+	ReviewerVerdict   string             `json:"reviewer_verdict"`
+	OracleVerdict     string             `json:"oracle_verdict"`
+	ReviewerSummary   string             `json:"reviewer_summary,omitempty"`
+	OracleSummary     string             `json:"oracle_summary,omitempty"`
+	ReviewerDetails   string             `json:"reviewer_details,omitempty"`
+	OracleDetails     string             `json:"oracle_details,omitempty"`
+	JevChecks         []jev.Result       `json:"jev_checks,omitempty"`
+	VisualStoryboard  *visual.Storyboard `json:"visual_storyboard,omitempty"`
+	VisualArtifacts   []visual.Artifact  `json:"visual_artifacts,omitempty"`
+	VisualNotes       []string           `json:"visual_notes,omitempty"`
+	MarkdownReport    string             `json:"markdown_report"`
 }
 
 // Outcome summarizes one PR audit run.
@@ -277,7 +292,7 @@ func (o *Orchestrator) Run(ctx context.Context, wf store.PRWorkflow, repo config
 		return out, ctx.Err()
 	}
 	if stageErr == nil {
-		o.runRoles(ctx, st, wf, tier, diffText, &report)
+		o.runRoles(ctx, st, wf, tier, diffText, &report, repo.Audit.EffectiveRoleTimeout())
 		if ctx.Err() != nil {
 			return out, ctx.Err()
 		}
@@ -287,6 +302,18 @@ func (o *Orchestrator) Run(ctx context.Context, wf store.PRWorkflow, repo config
 		}
 		report.Summary = buildExecutiveSummary(wf, report, evidence)
 		o.runJevChecks(ctx, &report, diffText, evidence)
+		if repo.Audit.VisualPreviewEnabled() {
+			if o.Store != nil {
+				curWF, gErr := o.Store.GetPRWorkflowByID(wf.WorkflowID)
+				if gErr != nil {
+					return out, gErr
+				}
+				if curWF.FencingToken != wf.FencingToken {
+					return out, store.ErrFencingTokenMismatch
+				}
+			}
+			o.buildVisualArtifacts(ctx, wf, repo, st, wtDir, env, touched, readToken, &report)
+		}
 	}
 	// Even when sandbox stage preparation fails and no LLM role can run, persist a clear
 	// Chinese blocking summary so the decision card never shows an empty executive summary.
@@ -341,7 +368,7 @@ func (o *Orchestrator) prepareStage(sourceDir string) (*sandbox.Stage, func(), e
 	return o.Sandbox.PrepareWorktreeStage(sourceDir, execTools, sandbox.StageOptions{})
 }
 
-func (o *Orchestrator) runRoles(ctx context.Context, st *sandbox.Stage, wf store.PRWorkflow, tier, diffText string, report *AuditReport) {
+func (o *Orchestrator) runRoles(ctx context.Context, st *sandbox.Stage, wf store.PRWorkflow, tier, diffText string, report *AuditReport, roleTimeout time.Duration) {
 	runner := o.RoleRunner
 	usingSandboxPig := runner == nil
 	if usingSandboxPig {
@@ -412,7 +439,7 @@ func (o *Orchestrator) runRoles(ctx context.Context, st *sandbox.Stage, wf store
 			Message:    fmt.Sprintf("请使用只读工具 read/grep/find/ls 查阅 /work 中 PR #%d（提交 %s）的完整改动与调用方，按系统契约仅输出一个纯中文 JSON 审计结果块。", wf.PRNumber, wf.PRHeadSHA),
 			Stage:      st,
 			Sandbox:    o.Sandbox,
-			Timeout:    8 * time.Minute,
+			Timeout:    roleTimeout,
 		}
 		resp, err := runner.RunRole(ctx, req)
 		if ctx.Err() != nil {
@@ -440,14 +467,15 @@ func (o *Orchestrator) runRoles(ctx context.Context, st *sandbox.Stage, wf store
 }
 
 type roleAuditPayload struct {
-	Verdict        string   `json:"verdict"`
-	Summary        string   `json:"summary"`
-	ProposedSemver string   `json:"proposed_semver"`
-	MustFix        []string `json:"must_fix"`
-	ShouldFix      []string `json:"should_fix"`
-	NonBugfix      []string `json:"non_bugfix"`
-	ConsiderInbox  []string `json:"consider_inbox"`
-	DetailsMD      string   `json:"details_md"`
+	Verdict          string             `json:"verdict"`
+	Summary          string             `json:"summary"`
+	ProposedSemver   string             `json:"proposed_semver"`
+	MustFix          []string           `json:"must_fix"`
+	ShouldFix        []string           `json:"should_fix"`
+	NonBugfix        []string           `json:"non_bugfix"`
+	ConsiderInbox    []string           `json:"consider_inbox"`
+	DetailsMD        string             `json:"details_md"`
+	VisualStoryboard *visual.Storyboard `json:"visual_storyboard"`
 }
 
 func roleLabelZH(role string) string {
@@ -773,6 +801,15 @@ func mergeRoleFindings(role, text string, report *AuditReport) {
 			report.ProposedSemver = strings.ToLower(strings.TrimSpace(parsed.ProposedSemver))
 		}
 	}
+	// Visual storyboard: reviewer takes priority; oracle is adopted only when reviewer
+	// produced none. This never affects MustFix or any approval gate.
+	if normalized, ok := visual.NormalizeStoryboard(parsed.VisualStoryboard); ok {
+		if role == "reviewer" {
+			report.VisualStoryboard = normalized
+		} else if role == "oracle" && report.VisualStoryboard == nil {
+			report.VisualStoryboard = normalized
+		}
+	}
 	report.ShouldFix = appendUnique(report.ShouldFix, parsed.ShouldFix...)
 	report.NonBugfix = appendUnique(report.NonBugfix, parsed.NonBugfix...)
 	report.ConsiderInbox = appendUnique(report.ConsiderInbox, parsed.ConsiderInbox...)
@@ -1028,6 +1065,19 @@ func renderAuditMarkdown(in markdownInput) string {
 			} else {
 				fmt.Fprintf(&b, "- `%s`：%s（概率 `%.2f`）\n", ch.Task, jevVerdictZH(ch.Verdict), ch.Probability)
 			}
+		}
+		b.WriteByte('\n')
+	}
+
+	b.WriteString("## 九、可视化预览与示意图\n\n")
+	if len(in.Report.VisualArtifacts) == 0 && len(in.Report.VisualNotes) == 0 {
+		b.WriteString("- 本次未附可视化预览。\n\n")
+	} else {
+		for _, art := range in.Report.VisualArtifacts {
+			fmt.Fprintf(&b, "- %s（来源：%s）\n", art.Caption, visualSourceZH(art.Source))
+		}
+		for _, n := range in.Report.VisualNotes {
+			fmt.Fprintf(&b, "- 说明：%s\n", n)
 		}
 		b.WriteByte('\n')
 	}

@@ -1,14 +1,22 @@
 package daemon_test
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -293,6 +301,12 @@ func (r *prTGRecorder) snapshot() ([]string, []map[string]any) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]string{}, r.calls...), append([]map[string]any{}, r.payload...)
+}
+
+func (r *prTGRecorder) snapshotWithBodies() ([]string, []map[string]any, []string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string{}, r.calls...), append([]map[string]any{}, r.payload...), append([]string{}, r.rawBody...)
 }
 
 func (r *prTGRecorder) snapshotDocTexts() ([]string, []string) {
@@ -1794,4 +1808,408 @@ func newCustomTopicRecorder(t *testing.T, onCreate func(map[string]any)) (*httpt
 	}))
 	sup, _, _ := newPRTestSupervisor(t, tg.URL)
 	return tg, sup
+}
+
+func TestPRControlPlane_VisualArtifactsSentOnceAndCardSummary(t *testing.T) {
+	sup, st, rec, cfg := newPRRecordedSupervisorWithConfig(t)
+	ctx := context.Background()
+	wf, _, err := st.UpsertPRWorkflow(store.PRWorkflow{
+		WorkflowID: "prw-visual1111111111", RepoID: "repo-1", PRNumber: 93, PRHeadSHA: "sha-vis-93",
+		TGChatID: -100, TGThreadID: 4242, State: store.PRStateAwaitingTGDecision,
+	}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := cfg.PRVisualsGenDirFor(wf.WorkflowID, wf.FencingToken)
+	if dir == "" {
+		t.Fatal("visuals dir must be valid for workflow id")
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pngData := []byte{
+		0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+		0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+		0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+		0x42, 0x60, 0x82,
+	}
+	gifData := []byte("GIF89a\x01\x00\x01\x00\x00\x00\x00;")
+	if err := os.WriteFile(filepath.Join(dir, "storyboard-before-after-01.png"), pngData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "storyboard-interaction-01.gif"), gifData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(t.TempDir(), "sentinel.txt")
+	if err := os.WriteFile(sentinel, []byte("KEEP"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(sentinel, filepath.Join(dir, "evil-01.png")); err != nil {
+		t.Fatal(err)
+	}
+	report := `{"markdown_report":"# 可视化测试报告\n` + strings.Repeat("审计正文内容\\n", 40) + `","visual_artifacts":[` +
+		`{"kind":"photo","filename":"storyboard-before-after-01.png","caption":"交互示意图（非实机像素）","source":"storyboard"},` +
+		`{"kind":"animation","filename":"storyboard-interaction-01.gif","caption":"交互演示动图","source":"storyboard"}]}`
+	if err := st.UpdatePRWorkflowAuditArtifacts(wf.WorkflowID, wf.FencingToken, store.PRWorkflowAuditPatch{
+		AuditReportJSON: &report,
+	}, 0); err != nil {
+		t.Fatal(err)
+	}
+	wf, _ = st.GetPRWorkflowByID(wf.WorkflowID)
+	decisionMsgID := int64(101)
+	if err := st.UpdatePRWorkflowTG(wf.WorkflowID, store.PRWorkflowTGUpdate{TGDecisionMsgID: &decisionMsgID}, 0); err != nil {
+		t.Fatal(err)
+	}
+	wf, _ = st.GetPRWorkflowByID(wf.WorkflowID)
+
+	rec.reset()
+	sup.SendCurrentPRCardForTest(ctx, wf.WorkflowID, wf.TGThreadID)
+	methods, payloads, bodies := rec.snapshotWithBodies()
+	if callCount(methods, "sendPhoto") != 1 || callCount(methods, "sendAnimation") != 1 || callCount(methods, "sendDocument") != 1 {
+		t.Fatalf("expected exactly 1 sendPhoto + 1 sendAnimation + 1 sendDocument, got calls=%v", methods)
+	}
+	var cardText string
+	for i, m := range methods {
+		if m == "editMessageText" {
+			if txt, ok := payloads[i]["text"].(string); ok {
+				cardText = txt
+			}
+		}
+		if m == "sendPhoto" {
+			if !strings.Contains(bodies[i], `name="photo"`) || !strings.Contains(bodies[i], `filename="storyboard-before-after-01.png"`) {
+				t.Fatalf("sendPhoto multipart field/filename mismatch: %s", bodies[i])
+			}
+			if !strings.Contains(bodies[i], `name="disable_notification"`) || !strings.Contains(bodies[i], "true") {
+				t.Fatalf("sendPhoto must be silent: %s", bodies[i])
+			}
+		}
+		if m == "sendAnimation" {
+			if !strings.Contains(bodies[i], `name="animation"`) || !strings.Contains(bodies[i], `filename="storyboard-interaction-01.gif"`) {
+				t.Fatalf("sendAnimation multipart field/filename mismatch: %s", bodies[i])
+			}
+		}
+	}
+	if !strings.Contains(cardText, "可视化预览：") || !strings.Contains(cardText, "已附 2 份交互示意图与演示动图，详见下方") {
+		t.Fatalf("decision card missing Chinese visual summary: %q", cardText)
+	}
+	if data, _ := os.ReadFile(sentinel); string(data) != "KEEP" {
+		t.Fatalf("symlink artifact target must never be read/sent: %q", string(data))
+	}
+	after, _ := st.GetPRWorkflowByID(wf.WorkflowID)
+	if after.TGReportDocMsgID != 900 {
+		t.Fatalf("expected persisted TGReportDocMsgID=900, got %d", after.TGReportDocMsgID)
+	}
+
+	// Second render for the same generation must not resend photos/animations or the .md report.
+	rec.reset()
+	sup.SendCurrentPRCardForTest(ctx, wf.WorkflowID, wf.TGThreadID)
+	methods2, _ := rec.snapshot()
+	if callCount(methods2, "sendPhoto") != 0 || callCount(methods2, "sendAnimation") != 0 || callCount(methods2, "sendDocument") != 0 {
+		t.Fatalf("visuals/report must be pushed at most once per generation, got calls=%v", methods2)
+	}
+
+	// Traversal filenames, symlinked artifacts, and non-existent files must be skipped while
+	// still uploading the .md report for a different workflow generation.
+	wf2, _, err := st.UpsertPRWorkflow(store.PRWorkflow{
+		WorkflowID: "prw-visual2222222222", RepoID: "repo-1", PRNumber: 94, PRHeadSHA: "sha-vis-94",
+		TGChatID: -100, TGThreadID: 4242, State: store.PRStateAwaitingTGDecision,
+	}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir2 := cfg.PRVisualsGenDirFor(wf2.WorkflowID, wf2.FencingToken)
+	if err := os.MkdirAll(dir2, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(sentinel, filepath.Join(dir2, "evil-01.png")); err != nil {
+		t.Fatal(err)
+	}
+	badReport := `{"markdown_report":"# 可视化异常校验\n` + strings.Repeat("正文内容\\n", 40) + `","visual_artifacts":[` +
+		`{"kind":"photo","filename":"../escape.png","source":"storyboard"},` +
+		`{"kind":"photo","filename":"evil-01.png","source":"storyboard"},` +
+		`{"kind":"photo","filename":"missing-01.png","source":"storyboard"}]}`
+	if err := st.UpdatePRWorkflowAuditArtifacts(wf2.WorkflowID, wf2.FencingToken, store.PRWorkflowAuditPatch{
+		AuditReportJSON: &badReport,
+	}, 0); err != nil {
+		t.Fatal(err)
+	}
+	wf2, _ = st.GetPRWorkflowByID(wf2.WorkflowID)
+	dec2 := int64(102)
+	if err := st.UpdatePRWorkflowTG(wf2.WorkflowID, store.PRWorkflowTGUpdate{TGDecisionMsgID: &dec2}, 0); err != nil {
+		t.Fatal(err)
+	}
+	rec.reset()
+	sup.SendCurrentPRCardForTest(ctx, wf2.WorkflowID, wf2.TGThreadID)
+	methods3, _ := rec.snapshot()
+	if callCount(methods3, "sendPhoto") != 0 || callCount(methods3, "sendAnimation") != 0 {
+		t.Fatalf("invalid/symlink/missing visual artifacts must be skipped, got calls=%v", methods3)
+	}
+	if callCount(methods3, "sendDocument") != 1 {
+		t.Fatalf("invalid visuals must not block .md report upload, got calls=%v", methods3)
+	}
+	if data, _ := os.ReadFile(sentinel); string(data) != "KEEP" {
+		t.Fatalf("symlink artifact target must never be read/sent: %q", string(data))
+	}
+}
+
+func TestPRControlPlane_ConcurrentPBSemverBumpDoesNotResendReportOrVisuals(t *testing.T) {
+	sup, st, rec, _ := newPRRecordedSupervisorWithConfig(t)
+	ctx := context.Background()
+	wf, _, err := st.UpsertPRWorkflow(store.PRWorkflow{
+		WorkflowID: "prw-pbconc1111111111", RepoID: "repo-1", PRNumber: 109, PRHeadSHA: "sha-pb-109",
+		TGChatID: -100, TGThreadID: 4242, State: store.PRStateAwaitingTGDecision,
+		ProposedSemver: "patch",
+	}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := `{"markdown_report":"# 并发版本切换测试报告\n` + strings.Repeat("审计内容行\\n", 40) + `","go_evidence_summary":"PASS"}`
+	if err := st.UpdatePRWorkflowAuditArtifacts(wf.WorkflowID, wf.FencingToken, store.PRWorkflowAuditPatch{
+		AuditReportJSON: &report,
+	}, 0); err != nil {
+		t.Fatal(err)
+	}
+	decMsg := int64(101)
+	if err := st.UpdatePRWorkflowTG(wf.WorkflowID, store.PRWorkflowTGUpdate{TGDecisionMsgID: &decMsg}, 0); err != nil {
+		t.Fatal(err)
+	}
+	wf, _ = st.GetPRWorkflowByID(wf.WorkflowID)
+
+	docEntered := make(chan struct{})
+	releaseDoc := make(chan struct{})
+	var once sync.Once
+	rec.setOnSendDocument(func(_ map[string]any, callIndex int) (string, bool) {
+		if callIndex == 1 {
+			once.Do(func() { close(docEntered) })
+			<-releaseDoc
+			return `{"ok":true,"result":{"message_id":901}}`, true
+		}
+		return `{"ok":true,"result":{"message_id":902}}`, true
+	})
+
+	cardDone := make(chan struct{})
+	go func() {
+		defer close(cardDone)
+		sup.SendCurrentPRCardForTest(ctx, wf.WorkflowID, wf.TGThreadID)
+	}()
+	<-docEntered
+
+	// Operator taps pb while sendDocument is in flight: rev bumps (1 -> 2), proposed_semver -> minor,
+	// while fencing_token and audit_report_json remain identical.
+	pbDone := make(chan error, 1)
+	go func() {
+		_, err := sup.PRDecisionFromTelegram(ctx, "pb", wf.WorkflowID, wf.Rev, "telegram:7")
+		pbDone <- err
+	}()
+	// Let pb commit its DB CAS update before releasing sendDocument (PRDecisionFromTelegram applies
+	// ApplyPRDecisionCASWithGuard BEFORE waiting on sendCurrentPRCard's per-workflow card lock).
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if cur, gErr := st.GetPRWorkflowByID(wf.WorkflowID); gErr == nil && cur.ProposedSemver == "minor" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	close(releaseDoc)
+	<-cardDone
+	if err := <-pbDone; err != nil {
+		t.Fatalf("concurrent pb failed: %v", err)
+	}
+
+	methods, payloads := rec.snapshot()
+	if got := callCount(methods, "sendDocument"); got != 1 {
+		t.Fatalf("concurrent pb semver bump must NOT re-upload .md report a second time, sendDocument count=%d calls=%v", got, methods)
+	}
+	after, _ := st.GetPRWorkflowByID(wf.WorkflowID)
+	if after.TGReportDocMsgID != 901 || after.ProposedSemver != "minor" {
+		t.Fatalf("expected TGReportDocMsgID=901 and ProposedSemver=minor, got %+v", after)
+	}
+	edits := editPayloads(methods, payloads)
+	if len(edits) == 0 {
+		t.Fatalf("expected edited decision card, calls=%v", methods)
+	}
+	lastText, _ := edits[len(edits)-1]["text"].(string)
+	if !strings.Contains(lastText, "小版本") {
+		t.Fatalf("final card must converge to bumped 小版本 semver, got %q", lastText)
+	}
+}
+
+func makeLargeValidPNG(t *testing.T, minBytes int) []byte {
+	t.Helper()
+	// Build a valid PNG and pad with an ancillary tEXt chunk before IEND so it stays a 100%
+	// valid PNG > 4 MiB without spending seconds compressing millions of random pixels under -race.
+	img := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	img.Set(0, 0, color.RGBA{R: 10, G: 20, B: 30, A: 255})
+	var base bytes.Buffer
+	if err := png.Encode(&base, img); err != nil {
+		t.Fatal(err)
+	}
+	raw := base.Bytes()
+	if len(raw) >= minBytes {
+		return raw
+	}
+	// Insert padding bytes before the final 12-byte IEND chunk; PNG magic header remains intact.
+	padLen := minBytes - len(raw) + 64
+	var out bytes.Buffer
+	out.Write(raw[:len(raw)-12])
+	out.Write(bytes.Repeat([]byte{'A'}, padLen))
+	out.Write(raw[len(raw)-12:])
+	return out.Bytes()
+}
+
+func TestPRControlPlane_Visual45MBPhotoSHA256GuardIdempotentRetryAndTerminalGC(t *testing.T) {
+	sup, st, rec, cfg := newPRRecordedSupervisorWithConfig(t)
+	ctx := context.Background()
+
+	// 1. Static-only storyboard summary ("交互示意图" without "与演示动图"), 4.5 MiB author PNG
+	// allowed under 5 MiB MaxPhotoBytes, SHA-256 tampered file rejected, and sendDocument first
+	// HTTP 500 retry skips already-sent photos via .sent-<sha256> marker!
+	wf, _, err := st.UpsertPRWorkflow(store.PRWorkflow{
+		WorkflowID: "prw-vis45mb111111111", RepoID: "repo-1", PRNumber: 110, PRHeadSHA: "sha-110",
+		TGChatID: -100, TGThreadID: 4242, State: store.PRStateAwaitingTGDecision,
+	}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	genDir := cfg.PRVisualsGenDirFor(wf.WorkflowID, wf.FencingToken)
+	if err := os.MkdirAll(genDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	photo45MB := makeLargeValidPNG(t, 4500*1024)
+	sum45 := sha256.Sum256(photo45MB)
+	sha45 := hex.EncodeToString(sum45[:])
+	if err := os.WriteFile(filepath.Join(genDir, "author-01.png"), photo45MB, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Tampered storyboard file: disk bytes do not match recorded SHA-256.
+	smallPNG := makeLargeValidPNG(t, 128)
+	if err := os.WriteFile(filepath.Join(genDir, "storyboard-before-after-01.png"), smallPNG, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wrongSHA := strings.Repeat("f", 64)
+	report := fmt.Sprintf(`{"markdown_report":%s,"visual_artifacts":[`+
+		`{"kind":"photo","filename":"author-01.png","caption":"作者大图","source":"author","sha256":%q,"bytes":%d},`+
+		`{"kind":"photo","filename":"storyboard-before-after-01.png","caption":"篡改图","source":"storyboard","sha256":%q,"bytes":%d}]}`,
+		mustJSONString("# 报告\n"+strings.Repeat("正文\n", 60)), sha45, len(photo45MB), wrongSHA, len(smallPNG))
+	if err := st.UpdatePRWorkflowAuditArtifacts(wf.WorkflowID, wf.FencingToken, store.PRWorkflowAuditPatch{
+		AuditReportJSON: &report,
+	}, 0); err != nil {
+		t.Fatal(err)
+	}
+	decID := int64(101)
+	_ = st.UpdatePRWorkflowTG(wf.WorkflowID, store.PRWorkflowTGUpdate{TGDecisionMsgID: &decID}, 0)
+
+	// Make first sendDocument fail with invalid JSON / 500-equivalent error so TGReportDocMsgID stays 0.
+	rec.setOnSendDocument(func(_ map[string]any, callIndex int) (string, bool) {
+		if callIndex == 1 {
+			return "not-json-500-simulated", true
+		}
+		return `{"ok":true,"result":{"message_id":950}}`, true
+	})
+
+	sup.SendCurrentPRCardForTest(ctx, wf.WorkflowID, wf.TGThreadID)
+	methods1, payloads1 := rec.snapshot()
+	if got := callCount(methods1, "sendPhoto"); got != 1 {
+		t.Fatalf("expected 4.5 MiB photo sent once and tampered photo skipped, sendPhoto=%d calls=%v", got, methods1)
+	}
+	edits1 := editPayloads(methods1, payloads1)
+	if len(edits1) == 0 {
+		t.Fatalf("expected card edit, calls=%v", methods1)
+	}
+	cardHTML, _ := edits1[len(edits1)-1]["text"].(string)
+	if !strings.Contains(cardHTML, "已附 1 份交互示意图") || strings.Contains(cardHTML, "与演示动图") {
+		t.Fatalf("static-only storyboard must not claim animation GIF in summary: %q", cardHTML)
+	}
+	midWF, _ := st.GetPRWorkflowByID(wf.WorkflowID)
+	if midWF.TGReportDocMsgID != 0 {
+		t.Fatalf("failed first sendDocument must leave TGReportDocMsgID=0, got %d", midWF.TGReportDocMsgID)
+	}
+
+	// Retry sendCurrentPRCard: .sent-<sha256> marker must skip re-uploading the 4.5 MiB photo!
+	sup.SendCurrentPRCardForTest(ctx, wf.WorkflowID, wf.TGThreadID)
+	methods2, _ := rec.snapshot()
+	if got := callCount(methods2, "sendPhoto"); got != 1 {
+		t.Fatalf("retry after sendDocument failure must NOT resend already-sent photo, total sendPhoto=%d calls=%v", got, methods2)
+	}
+	afterWF, _ := st.GetPRWorkflowByID(wf.WorkflowID)
+	if afterWF.TGReportDocMsgID != 950 {
+		t.Fatalf("expected retry to persist TGReportDocMsgID=950, got %d", afterWF.TGReportDocMsgID)
+	}
+
+	// 2. Direct Store seam check for SetPRWorkflowReportDocMsgIDIfCurrent.
+	if err := st.SetPRWorkflowReportDocMsgIDIfCurrent(wf.WorkflowID, afterWF.FencingToken, afterWF.AuditReportJSON, 951, 0); !errors.Is(err, store.ErrPRWorkflowCASConflict) {
+		t.Fatalf("non-zero tg_report_doc_msg_id must reject second writeback with ErrPRWorkflowCASConflict, got %v", err)
+	}
+	if err := st.SetPRWorkflowReportDocMsgIDIfCurrent(wf.WorkflowID, afterWF.FencingToken+9, afterWF.AuditReportJSON, 951, 0); !errors.Is(err, store.ErrFencingTokenMismatch) {
+		t.Fatalf("stale fencing token must return ErrFencingTokenMismatch, got %v", err)
+	}
+
+	// 3. Terminal & expired-DEPLOYED visual directories are reclaimed by SweepPRTopicClose and
+	// RunMaintenance, while AWAITING_TG_DECISION, BLOCKED_PROTECTED_PATH, AUDITING, and active
+	// DEPLOYED directories remain intact.
+	nowMs := time.Now().UnixMilli()
+	type gcCase struct {
+		id         string
+		pr         int
+		state      string
+		dueMs      int64
+		wantRemove bool
+	}
+	cases := []gcCase{
+		{"prw-gcrejected111111", 201, store.PRStateRejected, 0, true},
+		{"prw-gcclosed11111111", 202, store.PRStateClosedUpstream, 0, true},
+		{"prw-gccompleted11111", 203, store.PRStateCompleted, 0, true},
+		{"prw-gcfailed11111111", 204, store.PRStateFailed, 0, true},
+		{"prw-gcdepexpired1111", 205, store.PRStateDeployed, nowMs - 1000, true},
+		{"prw-gcdepactive11111", 206, store.PRStateDeployed, nowMs + 3600_000, false},
+		{"prw-gcawaiting111111", 207, store.PRStateAwaitingTGDecision, 0, false},
+		{"prw-gcblockedprot111", 208, store.PRStateBlockedProtected, 0, false},
+		{"prw-gcauditing111111", 209, store.PRStateAuditing, 0, false},
+	}
+	for _, tc := range cases {
+		created, _, uErr := st.UpsertPRWorkflow(store.PRWorkflow{
+			WorkflowID: tc.id, RepoID: "repo-1", PRNumber: tc.pr, PRHeadSHA: "sha-gc",
+			TGChatID: -100, TGThreadID: 4242, State: tc.state,
+		}, nowMs)
+		if uErr != nil {
+			t.Fatal(uErr)
+		}
+		if tc.dueMs != 0 {
+			due := tc.dueMs
+			if err := st.UpdatePRWorkflowTG(created.WorkflowID, store.PRWorkflowTGUpdate{TopicCloseDueMs: &due}, nowMs); err != nil {
+				t.Fatal(err)
+			}
+		}
+		d := cfg.PRVisualsGenDirFor(created.WorkflowID, created.FencingToken)
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "a.png"), smallPNG, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	orphanDir := cfg.PRVisualsDirFor("prw-gcorphan99999999")
+	if err := os.MkdirAll(filepath.Join(orphanDir, "f1"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := sup.RunMaintenance(ctx); err != nil {
+		t.Fatalf("RunMaintenance failed: %v", err)
+	}
+	sup.SweepPRTopicClose(ctx)
+
+	if _, err := os.Lstat(orphanDir); !os.IsNotExist(err) {
+		t.Fatalf("orphan visual dir %s must be reclaimed (err=%v)", orphanDir, err)
+	}
+	for _, tc := range cases {
+		wfDir := cfg.PRVisualsDirFor(tc.id)
+		_, statErr := os.Lstat(wfDir)
+		if tc.wantRemove && !os.IsNotExist(statErr) {
+			t.Fatalf("state %s (%s) visual dir must be reclaimed, statErr=%v", tc.state, tc.id, statErr)
+		}
+		if !tc.wantRemove && statErr != nil {
+			t.Fatalf("state %s (%s) visual dir must NOT be deleted, statErr=%v", tc.state, tc.id, statErr)
+		}
+	}
 }

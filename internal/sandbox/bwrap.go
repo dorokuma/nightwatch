@@ -194,6 +194,9 @@ func MandatoryArgs(cfg config.SandboxConfig) []string {
 		"--ro-bind-try", "/usr/lib64", "/usr/lib64",
 		"--ro-bind-try", "/usr/include", "/usr/include",
 		"--ro-bind-try", "/usr/share", "/usr/share",
+		// Read-only font configuration only (no credentials); lets rsvg-convert resolve
+		// Noto Sans CJK inside the sandbox.
+		"--ro-bind-try", "/etc/fonts", "/etc/fonts",
 		"--ro-bind-try", "/usr/libexec", "/usr/libexec",
 		"--ro-bind-try", "/usr/sbin", "/usr/sbin",
 		"--symlink", "usr/lib", "/lib",

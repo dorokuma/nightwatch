@@ -27,6 +27,7 @@ const sandboxJSONOutputSpec = `
    - "non_bugfix": 字符串数组，如果 PR 包含任何「非修故障改动」（新功能、UI/样式/图标/布局/交互调整、性能优化或重构），逐条用纯中文讲清「改了什么」以及「对原有设计的影响」（无则 []）。
    - "consider_inbox": 字符串数组，值得留档备忘的长期改进建议（纯中文；无则 []）。
    - "details_md": 简洁清晰的中文详细核验说明（含关键文件与核查依据，写入 .md 附件供需要时查阅）。
+   - "visual_storyboard": 可选对象，仅当 PR 涉及界面、布局、图标、样式、交互、快捷键或用户可见流程变化时填写，否则省略或设为 null。全部使用短小通俗中文并严格忠实于 /work 真实代码，不得编造代码里不存在的行为。结构：{"title":"主题（最多 42 字）","before_title":"改前标题","before_points":["改前要点"],"before_ui":["改前界面元素"],"after_title":"改后标题","after_points":["改后要点"],"after_ui":["改后界面元素"],"steps":[{"label":"步骤名","action":"用户操作","ui_state":["该步界面状态"],"highlight":"变化效果"}]}。before_points/after_points/before_ui/after_ui 各最多 5 条、每条最多 48 字；steps 最多 5 步。
 `
 
 // ReviewerPrompt builds the sandboxed read-only PR reviewer prompt.
