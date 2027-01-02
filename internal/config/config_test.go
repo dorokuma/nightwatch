@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dorokuma/nightwatch/internal/config"
 )
@@ -547,4 +548,117 @@ func containsStr(list []string, want string) bool {
 		}
 	}
 	return false
+}
+
+func TestPRAuditRoleTimeoutVisualPreviewPreviewCmdAndVisualsDir(t *testing.T) {
+	repoDir := t.TempDir()
+	stateDir := t.TempDir()
+
+	// 1. Defaults: 15-minute role timeout, visual preview enabled, empty preview_cmd.
+	cfg, err := config.Parse(`
+[[repos]]
+name = "alpha"
+path = "`+repoDir+`"
+
+[daemon]
+state_dir = "`+stateDir+`"
+`, repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auditCfg := cfg.EffectiveRepos()[0].Audit
+	if got := auditCfg.EffectiveRoleTimeout(); got != 15*time.Minute {
+		t.Fatalf("default EffectiveRoleTimeout = %v, want 15m", got)
+	}
+	if !auditCfg.VisualPreviewEnabled() {
+		t.Fatal("default VisualPreviewEnabled must be true when unset")
+	}
+	if auditCfg.PreviewCmd != "" {
+		t.Fatalf("default PreviewCmd = %q, want empty", auditCfg.PreviewCmd)
+	}
+
+	// 2. TOML values are decoded (role_timeout_sec, visual_preview=false, preview_cmd).
+	cfg2, err := config.Parse(`
+[[repos]]
+name = "alpha"
+path = "`+repoDir+`"
+
+  [repos.audit]
+  role_timeout_sec = 120
+  visual_preview = false
+  preview_cmd = "/usr/local/bin/preview --out $NIGHTWATCH_PREVIEW_DIR"
+
+[daemon]
+state_dir = "`+stateDir+`"
+`, repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a2 := cfg2.EffectiveRepos()[0].Audit
+	if got := a2.EffectiveRoleTimeout(); got != 120*time.Second {
+		t.Fatalf("configured EffectiveRoleTimeout = %v, want 120s", got)
+	}
+	if a2.VisualPreviewEnabled() {
+		t.Fatal("explicit visual_preview=false must disable visuals")
+	}
+	if !strings.Contains(a2.PreviewCmd, "$NIGHTWATCH_PREVIEW_DIR") {
+		t.Fatalf("PreviewCmd not decoded: %q", a2.PreviewCmd)
+	}
+
+	// 3. Clamping: unset/<=0 -> 900s, <60 -> 60s, >3600 -> 3600s, boundaries preserved.
+	for _, tc := range []struct {
+		in   int
+		want time.Duration
+	}{
+		{0, 900 * time.Second},
+		{-30, 900 * time.Second},
+		{1, 60 * time.Second},
+		{59, 60 * time.Second},
+		{60, 60 * time.Second},
+		{900, 900 * time.Second},
+		{3600, 3600 * time.Second},
+		{3601, 3600 * time.Second},
+		{99999, 3600 * time.Second},
+	} {
+		if got := (config.PRAuditConfig{RoleTimeoutSec: tc.in}).EffectiveRoleTimeout(); got != tc.want {
+			t.Fatalf("RoleTimeoutSec=%d -> %v, want %v", tc.in, got, tc.want)
+		}
+	}
+
+	// 4. VisualPreview nil/true/false.
+	tr, fl := true, false
+	if !(config.PRAuditConfig{VisualPreview: nil}).VisualPreviewEnabled() {
+		t.Fatal("nil VisualPreview must default true")
+	}
+	if !(config.PRAuditConfig{VisualPreview: &tr}).VisualPreviewEnabled() {
+		t.Fatal("VisualPreview=true must enable")
+	}
+	if (config.PRAuditConfig{VisualPreview: &fl}).VisualPreviewEnabled() {
+		t.Fatal("VisualPreview=false must disable")
+	}
+
+	// 5. PRVisualsDirFor sanitization and traversal rejection.
+	wantDir := filepath.Join(stateDir, "visuals", "prw-abc_123")
+	if got := cfg.PRVisualsDirFor("prw-abc_123"); got != wantDir {
+		t.Fatalf("PRVisualsDirFor valid = %q, want %q", got, wantDir)
+	}
+	if got := cfg.PRVisualsDirFor("prw!@#abc"); got != filepath.Join(stateDir, "visuals", "prwabc") {
+		t.Fatalf("PRVisualsDirFor should keep only [a-zA-Z0-9_-], got %q", got)
+	}
+	for _, bad := range []string{"", "   ", "..", "../etc", "a/b", "a\\b", "a..b", "中文", "a\x00b"} {
+		if got := cfg.PRVisualsDirFor(bad); got != "" {
+			t.Fatalf("PRVisualsDirFor(%q) = %q, want empty rejection", bad, got)
+		}
+		if got := cfg.PRVisualsGenDirFor(bad, 3); got != "" {
+			t.Fatalf("PRVisualsGenDirFor(%q, 3) = %q, want empty rejection", bad, got)
+		}
+	}
+	if got := cfg.PRVisualsGenDirFor("prw-abc_123", 7); got != filepath.Join(wantDir, "f7") {
+		t.Fatalf("PRVisualsGenDirFor token=7 = %q, want %q", got, filepath.Join(wantDir, "f7"))
+	}
+	for _, zeroOrNeg := range []int64{0, -1, -99} {
+		if got := cfg.PRVisualsGenDirFor("prw-abc_123", zeroOrNeg); got != filepath.Join(wantDir, "f0") {
+			t.Fatalf("PRVisualsGenDirFor token=%d = %q, want f0", zeroOrNeg, got)
+		}
+	}
 }

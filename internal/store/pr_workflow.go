@@ -730,6 +730,72 @@ func (s *Store) UpdatePRWorkflowTG(wfID string, u PRWorkflowTGUpdate, nowMs int6
 	return nil
 }
 
+// SetPRWorkflowReportDocMsgIDIfCurrent atomically records tg_report_doc_msg_id on the writer
+// connection iff fencing_token and audit_report_json still match and tg_report_doc_msg_id == 0.
+// An in-flight semver bump (pb) only increments rev, so this writeback still succeeds and
+// prevents duplicate visual/.md uploads during bounded drift compensation, while any genuine
+// re-audit or Head-Drift (changed fencing_token or audit_report_json) is strictly rejected.
+func (s *Store) SetPRWorkflowReportDocMsgIDIfCurrent(wfID string, fencingToken int64, expectedAuditReportJSON string, docMsgID int64, nowMs int64) error {
+	if docMsgID <= 0 {
+		return errors.New("tg_report_doc_msg_id must be > 0")
+	}
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+	res, err := s.writer.Exec(
+		`UPDATE pr_workflows
+		 SET tg_report_doc_msg_id = ?, updated_at_ms = ?
+		 WHERE workflow_id = ? AND fencing_token = ? AND audit_report_json = ? AND tg_report_doc_msg_id = 0`,
+		docMsgID, nowMs, wfID, fencingToken, expectedAuditReportJSON,
+	)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		var curFencing int64
+		var curReport string
+		var curDocID int64
+		if err := s.reader.QueryRow(
+			`SELECT fencing_token, audit_report_json, tg_report_doc_msg_id FROM pr_workflows WHERE workflow_id = ?`,
+			wfID,
+		).Scan(&curFencing, &curReport, &curDocID); err != nil {
+			return ErrNotFound
+		}
+		if curFencing != fencingToken {
+			return ErrFencingTokenMismatch
+		}
+		return ErrPRWorkflowCASConflict
+	}
+	return nil
+}
+
+// PRWorkflowVisualState summarizes a PR workflow's lifecycle state for visual directory GC.
+type PRWorkflowVisualState struct {
+	WorkflowID      string
+	State           string
+	TopicCloseDueMs int64
+	UpdatedAtMs     int64
+}
+
+// ListPRWorkflowVisualStates returns the lifecycle fields of every PR workflow row without UI
+// pagination truncation so maintenance visual GC never misclassifies active workflows as orphans.
+func (s *Store) ListPRWorkflowVisualStates() ([]PRWorkflowVisualState, error) {
+	rows, err := s.reader.Query(`SELECT workflow_id, state, topic_close_due_ms, updated_at_ms FROM pr_workflows`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []PRWorkflowVisualState
+	for rows.Next() {
+		var item PRWorkflowVisualState
+		if err := rows.Scan(&item.WorkflowID, &item.State, &item.TopicCloseDueMs, &item.UpdatedAtMs); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
 // PRWorkflowAuditPatch carries optional Phase 2 audit artifacts. Only non-nil fields are written.
 type PRWorkflowAuditPatch struct {
 	GateTier           *string

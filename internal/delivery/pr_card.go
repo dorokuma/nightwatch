@@ -33,6 +33,7 @@ type PRCardInput struct {
 	ParseError           bool
 	CanEmergencyRollback bool
 	CostUSDMicros        int64
+	VisualSummary        string
 }
 
 const prCardRuneLimit = 3700
@@ -231,6 +232,9 @@ func renderBody(appendPlain func(string) bool, appendText func(string, string, s
 	}
 	if in.OracleVerdict != "" {
 		appendText("🔮 <b>红队复核：</b>", prCardVerdictZH(in.OracleVerdict), "\n", 300)
+	}
+	if visual := strings.TrimSpace(in.VisualSummary); visual != "" {
+		appendText("🖼 <b>可视化预览：</b>", visual, "\n", 160)
 	}
 	writeChecklist("⛔ 必须先修（阻断合并）", in.MustFix, "MF")
 	writeChecklist("⚠️ 非修故障改动（需确认是否接受）", in.NonBugfix, "NB")

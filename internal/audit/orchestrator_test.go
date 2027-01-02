@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dorokuma/nightwatch/internal/config"
 	"github.com/dorokuma/nightwatch/internal/jev"
@@ -26,12 +30,14 @@ type nopWriteCloser struct{ bytes.Buffer }
 func (*nopWriteCloser) Close() error { return nil }
 
 type mockRoleRunner struct {
-	calls []string
-	reply func(req RoleRequest) (RoleResponse, error)
+	calls    []string
+	timeouts []time.Duration
+	reply    func(req RoleRequest) (RoleResponse, error)
 }
 
 func (m *mockRoleRunner) RunRole(_ context.Context, req RoleRequest) (RoleResponse, error) {
 	m.calls = append(m.calls, req.Role)
+	m.timeouts = append(m.timeouts, req.Timeout)
 	if m.reply != nil {
 		return m.reply(req)
 	}
@@ -1092,5 +1098,585 @@ state_dir = "`+stateDir+`"
 	reloaded, _ := st.GetPRWorkflowByID(claimed.WorkflowID)
 	if !strings.Contains(reloaded.AuditReportJSON, "沙箱环境准备失败") {
 		t.Fatalf("persisted AuditReportJSON missing Chinese stage-failure summary: %s", reloaded.AuditReportJSON)
+	}
+}
+
+func TestMergeRoleFindings_VisualStoryboardPriorityAndGateIsolation(t *testing.T) {
+	report := &AuditReport{Tier: "B"}
+	mergeRoleFindings("oracle", `{"verdict":"APPROVE","summary":"通过","visual_storyboard":{"title":"oracle分镜","after_points":["新增按钮"]}}`, report)
+	if report.VisualStoryboard == nil || report.VisualStoryboard.Title != "oracle分镜" {
+		t.Fatalf("oracle storyboard must be adopted when reviewer produced none: %+v", report.VisualStoryboard)
+	}
+	mergeRoleFindings("reviewer", `{"verdict":"APPROVE","summary":"通过","visual_storyboard":{"title":"reviewer分镜","before_points":["旧界面"],"after_points":["新界面"]}}`, report)
+	if report.VisualStoryboard == nil || report.VisualStoryboard.Title != "reviewer分镜" {
+		t.Fatalf("reviewer storyboard must take priority over oracle: %+v", report.VisualStoryboard)
+	}
+	mergeRoleFindings("oracle", `{"verdict":"APPROVE","summary":"通过","visual_storyboard":{"title":"oracle覆盖尝试","after_points":["不应覆盖"]}}`, report)
+	if report.VisualStoryboard.Title != "reviewer分镜" {
+		t.Fatalf("later oracle storyboard must not overwrite reviewer storyboard: %+v", report.VisualStoryboard)
+	}
+	// Non-whitelisted verdict must fail closed and never contribute a storyboard.
+	mergeRoleFindings("reviewer", `{"verdict":"MAYBE","summary":"不确定","visual_storyboard":{"title":"非法分镜","after_points":["x"]}}`, report)
+	if report.VisualStoryboard.Title != "reviewer分镜" {
+		t.Fatalf("non-whitelisted verdict storyboard must be ignored: %+v", report.VisualStoryboard)
+	}
+	// Storyboard presence must never alter MustFix/ConsiderInbox gates.
+	clean := &AuditReport{Tier: "B"}
+	mergeRoleFindings("reviewer", `{"verdict":"APPROVE","summary":"通过","visual_storyboard":{"title":"示意","after_points":["新增"]}}`, clean)
+	if len(clean.MustFix) != 0 || len(clean.ConsiderInbox) != 0 {
+		t.Fatalf("storyboard must not pollute gates: must_fix=%v consider=%v", clean.MustFix, clean.ConsiderInbox)
+	}
+}
+
+func makeVisualTestPNG(t *testing.T) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 4, 4))
+	for y := 0; y < 4; y++ {
+		for x := 0; x < 4; x++ {
+			img.Set(x, y, color.RGBA{R: 0x22, G: 0xaa, B: 0x55, A: 0xff})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestOrchestrator_RoleTimeoutDefaultAndVisualPreviewDisabled(t *testing.T) {
+	repoDir, _ := initTempGitRepo(t)
+	headSHA := addCommit(t, repoDir, "pr-doc", "README.md", "# demo\n\ndocs update\n", "docs: update readme")
+	stateDir := t.TempDir()
+	st, err := store.Open(filepath.Join(stateDir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg, err := config.Parse(`
+[[repos]]
+name = "demo"
+path = "`+repoDir+`"
+remote_repo = "acme/demo"
+
+  [repos.audit]
+  visual_preview = false
+
+[daemon]
+state_dir = "`+stateDir+`"
+`, stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := cfg.EffectiveRepos()[0]
+	wf, _, err := st.UpsertPRWorkflow(store.PRWorkflow{
+		RepoID: repo.RepoID(), PRNumber: 61, PRTitle: "docs: update readme", IsExternal: true,
+		BaseBranch: "main", BaseSHA: "", HeadBranch: "pr-doc", PRHeadSHA: headSHA,
+		State: store.PRStateDiscovered,
+	}, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, ok, err := st.ClaimNextPRWorkflow([]string{store.PRStateDiscovered}, "test-worker", 60_000_000_000, 1000)
+	if err != nil || !ok {
+		t.Fatalf("claim failed: ok=%v err=%v", ok, err)
+	}
+	roles := &mockRoleRunner{}
+	orch := &Orchestrator{
+		Cfg:        cfg,
+		Store:      st,
+		Sandbox:    sandbox.NewRunner(cfg.Sandbox),
+		RoleRunner: roles,
+		JevClient:  jev.NewClient("http://127.0.0.1:1/v1", ""),
+	}
+	out, err := orch.Run(context.Background(), claimed, repo, "")
+	if err != nil {
+		t.Fatalf("orchestrator run failed: %v", err)
+	}
+	if len(roles.timeouts) == 0 {
+		t.Fatal("expected at least one role invocation")
+	}
+	for i, d := range roles.timeouts {
+		if d != 15*time.Minute {
+			t.Fatalf("default role timeout[%d] = %v, want 15m", i, d)
+		}
+	}
+	if len(out.Report.VisualArtifacts) != 0 {
+		t.Fatalf("visual_preview=false must produce no artifacts, got %+v", out.Report.VisualArtifacts)
+	}
+	if dir := cfg.PRVisualsDirFor(wf.WorkflowID); dir != "" {
+		if _, statErr := os.Lstat(dir); !os.IsNotExist(statErr) {
+			t.Fatalf("visual_preview=false must not create visuals dir %s (err=%v)", dir, statErr)
+		}
+	}
+	if !strings.Contains(out.Report.MarkdownReport, "## 九、可视化预览与示意图") || !strings.Contains(out.Report.MarkdownReport, "本次未附可视化预览") {
+		t.Fatalf("markdown report missing visuals section: %s", out.Report.MarkdownReport)
+	}
+}
+
+func TestOrchestrator_PreviewCmdPriorityOverStoryboardAndRoleTimeout(t *testing.T) {
+	repoDir, _ := initTempGitRepo(t)
+	pngBytes := makeVisualTestPNG(t)
+	headSHA := addCommit(t, repoDir, "pr-visual", "docs/shot.png", string(pngBytes), "docs: add screenshot")
+	stateDir := t.TempDir()
+	st, err := store.Open(filepath.Join(stateDir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg, err := config.Parse(`
+[[repos]]
+name = "demo"
+path = "`+repoDir+`"
+remote_repo = "acme/demo"
+
+  [repos.audit]
+  role_timeout_sec = 120
+  preview_cmd = "cp /work/docs/shot.png \"$NIGHTWATCH_PREVIEW_DIR/real.png\""
+  verify_cmd = "/bin/sh -c 'exit 0'"
+
+[daemon]
+state_dir = "`+stateDir+`"
+`, stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sandbox.CheckAvailability(cfg.Sandbox); err != nil {
+		t.Skipf("real bwrap unavailable: %v", err)
+	}
+	repo := cfg.EffectiveRepos()[0]
+	_, _, err = st.UpsertPRWorkflow(store.PRWorkflow{
+		RepoID: repo.RepoID(), PRNumber: 62, PRTitle: "docs: add screenshot", IsExternal: true,
+		BaseBranch: "main", BaseSHA: "", HeadBranch: "pr-visual", PRHeadSHA: headSHA,
+		State: store.PRStateDiscovered,
+	}, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, ok, err := st.ClaimNextPRWorkflow([]string{store.PRStateDiscovered}, "test-worker", 60_000_000_000, 1000)
+	if err != nil || !ok {
+		t.Fatalf("claim failed: ok=%v err=%v", ok, err)
+	}
+	storyboardJSON := `{"verdict":"APPROVE","summary":"新增了截图文档，建议合入。","visual_storyboard":{"title":"新增截图","before_points":["没有截图"],"after_points":["新增截图"],"steps":[{"label":"打开","action":"打开文档","ui_state":["显示截图"],"highlight":"看到新图"},{"label":"对比","action":"对比旧版","ui_state":["图片变化"],"highlight":"确认更新"}]}}`
+	roles := &mockRoleRunner{reply: func(req RoleRequest) (RoleResponse, error) {
+		return RoleResponse{Role: req.Role, Text: storyboardJSON, Settled: true}, nil
+	}}
+	orch := &Orchestrator{
+		Cfg:        cfg,
+		Store:      st,
+		Sandbox:    sandbox.NewRunner(cfg.Sandbox),
+		RoleRunner: roles,
+		JevClient:  jev.NewClient("http://127.0.0.1:1/v1", ""),
+	}
+	out, err := orch.Run(context.Background(), claimed, repo, "")
+	if err != nil {
+		t.Fatalf("orchestrator run failed: %v", err)
+	}
+	for i, d := range roles.timeouts {
+		if d != 120*time.Second {
+			t.Fatalf("configured role timeout[%d] = %v, want 120s", i, d)
+		}
+	}
+	if out.Report.VisualStoryboard == nil || out.Report.VisualStoryboard.Title != "新增截图" {
+		t.Fatalf("reviewer storyboard not merged: %+v", out.Report.VisualStoryboard)
+	}
+	if len(out.Report.MustFix) != 0 {
+		t.Fatalf("visual generation must not pollute MustFix: %v", out.Report.MustFix)
+	}
+	if len(out.Report.VisualArtifacts) != 1 {
+		t.Fatalf("preview_cmd real screenshot must suppress storyboard fallback, got %+v", out.Report.VisualArtifacts)
+	}
+	art := out.Report.VisualArtifacts[0]
+	if art.Source != "preview_cmd" || art.Kind != "photo" || art.Filename != "preview-01.png" {
+		t.Fatalf("unexpected preview artifact: %+v", art)
+	}
+	dir := cfg.PRVisualsGenDirFor(claimed.WorkflowID, claimed.FencingToken)
+	if dir == "" {
+		t.Fatal("visuals dir must be valid")
+	}
+	saved, rerr := os.ReadFile(filepath.Join(dir, art.Filename))
+	if rerr != nil || !bytes.Equal(saved, pngBytes) {
+		t.Fatalf("saved preview screenshot mismatch: err=%v len=%d", rerr, len(saved))
+	}
+	if !strings.Contains(out.Report.MarkdownReport, "## 九、可视化预览与示意图") ||
+		!strings.Contains(out.Report.MarkdownReport, "实机截图") {
+		t.Fatalf("markdown report must list 实机截图 source: %s", out.Report.MarkdownReport)
+	}
+	if strings.Contains(out.Report.MarkdownReport, "代码分镜示意图") {
+		t.Fatalf("storyboard must not be rendered when preview_cmd succeeded: %s", out.Report.MarkdownReport)
+	}
+}
+
+func TestOrchestrator_StoryboardFallbackRendering(t *testing.T) {
+	repoDir, _ := initTempGitRepo(t)
+	headSHA := addCommit(t, repoDir, "pr-story", "README.md", "# demo\n\nnew ui flow docs\n", "docs: describe ui flow")
+	stateDir := t.TempDir()
+	st, err := store.Open(filepath.Join(stateDir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg, err := config.Parse(`
+[[repos]]
+name = "demo"
+path = "`+repoDir+`"
+remote_repo = "acme/demo"
+
+[daemon]
+state_dir = "`+stateDir+`"
+`, stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sandbox.CheckAvailability(cfg.Sandbox); err != nil {
+		t.Skipf("real bwrap unavailable: %v", err)
+	}
+	for _, tool := range []string{"rsvg-convert", "ffmpeg"} {
+		if _, lerr := exec.LookPath(tool); lerr != nil {
+			t.Skipf("host missing %s: %v", tool, lerr)
+		}
+	}
+	repo := cfg.EffectiveRepos()[0]
+	_, _, err = st.UpsertPRWorkflow(store.PRWorkflow{
+		RepoID: repo.RepoID(), PRNumber: 63, PRTitle: "docs: describe ui flow", IsExternal: true,
+		BaseBranch: "main", BaseSHA: "", HeadBranch: "pr-story", PRHeadSHA: headSHA,
+		State: store.PRStateDiscovered,
+	}, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, ok, err := st.ClaimNextPRWorkflow([]string{store.PRStateDiscovered}, "test-worker", 60_000_000_000, 1000)
+	if err != nil || !ok {
+		t.Fatalf("claim failed: ok=%v err=%v", ok, err)
+	}
+	storyboardJSON := `{"verdict":"APPROVE","summary":"更新了界面流程文档，建议合入。","visual_storyboard":{"title":"新增主题切换","before_points":["只有浅色"],"before_ui":["浅色背景"],"after_points":["新增深色"],"after_ui":["深色背景"],"steps":[{"label":"点击","action":"点击月亮按钮","ui_state":["背景变深"],"highlight":"主题切换"},{"label":"刷新","action":"刷新页面","ui_state":["保持深色"],"highlight":"状态持久化"}]}}`
+	roles := &mockRoleRunner{reply: func(req RoleRequest) (RoleResponse, error) {
+		return RoleResponse{Role: req.Role, Text: storyboardJSON, Settled: true}, nil
+	}}
+	orch := &Orchestrator{
+		Cfg:        cfg,
+		Store:      st,
+		Sandbox:    sandbox.NewRunner(cfg.Sandbox),
+		RoleRunner: roles,
+		JevClient:  jev.NewClient("http://127.0.0.1:1/v1", ""),
+	}
+	out, err := orch.Run(context.Background(), claimed, repo, "")
+	if err != nil {
+		t.Fatalf("orchestrator run failed: %v", err)
+	}
+	if len(out.Report.VisualArtifacts) != 2 {
+		t.Fatalf("expected storyboard PNG + GIF fallback artifacts, got %+v notes=%v", out.Report.VisualArtifacts, out.Report.VisualNotes)
+	}
+	kinds := map[string]bool{}
+	for _, art := range out.Report.VisualArtifacts {
+		if art.Source != "storyboard" {
+			t.Fatalf("fallback artifact source must be storyboard: %+v", art)
+		}
+		kinds[art.Kind] = true
+		path := filepath.Join(cfg.PRVisualsGenDirFor(claimed.WorkflowID, claimed.FencingToken), art.Filename)
+		info, statErr := os.Lstat(path)
+		if statErr != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+			t.Fatalf("storyboard artifact file missing/invalid %s: %v", path, statErr)
+		}
+	}
+	if !kinds["photo"] || !kinds["animation"] {
+		t.Fatalf("expected photo + animation storyboard artifacts, got kinds=%v", kinds)
+	}
+	if !strings.Contains(out.Report.MarkdownReport, "代码分镜示意图") {
+		t.Fatalf("markdown report must label storyboard source: %s", out.Report.MarkdownReport)
+	}
+}
+
+type staticPRBodyFetcher struct {
+	body string
+}
+
+func (f staticPRBodyFetcher) FetchPRBody(context.Context, config.RepoTargetConfig, int, string) (string, error) {
+	return f.body, nil
+}
+
+func TestOrchestrator_VisualSlotBudgetDeletedSVGAndExternalAntiMasking(t *testing.T) {
+	for _, tool := range []string{"bwrap", "rsvg-convert", "ffmpeg"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("host missing %s: %v", tool, err)
+		}
+	}
+	repoDir, baseSHA := initTempGitRepo(t)
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-c", "core.hooksPath=/dev/null"}, args...)...)
+		cmd.Dir = repoDir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	svgA := `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><circle cx="32" cy="32" r="20" fill="#ef4444"/></svg>`
+	svgB := `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect x="8" y="8" width="48" height="48" fill="#22c55e"/></svg>`
+	for _, delName := range []string{"icons/aaa-del1.svg", "icons/aaa-del2.svg", "icons/aaa-del3.svg"} {
+		full := filepath.Join(repoDir, delName)
+		_ = os.MkdirAll(filepath.Dir(full), 0o755)
+		_ = os.WriteFile(full, []byte(svgA), 0o644)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "seed old svgs")
+	baseSHA = runGit("rev-parse", "HEAD")
+
+	runGit("checkout", "-B", "pr-svg-budget", "main")
+	runGit("rm", "icons/aaa-del1.svg", "icons/aaa-del2.svg", "icons/aaa-del3.svg")
+	for _, newName := range []string{"icons/new1.svg", "icons/new2.svg", "icons/new3.svg"} {
+		full := filepath.Join(repoDir, newName)
+		_ = os.MkdirAll(filepath.Dir(full), 0o755)
+		_ = os.WriteFile(full, []byte(svgB), 0o644)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "replace 3 deleted svgs with 3 new svgs")
+	headSHA := runGit("rev-parse", "HEAD")
+	runGit("checkout", "main")
+
+	stateDir := t.TempDir()
+	st, err := store.Open(filepath.Join(stateDir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg, err := config.Parse(`
+[[repos]]
+name = "demo"
+path = "`+repoDir+`"
+remote_repo = "acme/demo"
+
+  [repos.audit]
+  verify_cmd = "/bin/sh -c 'exit 0'"
+
+[daemon]
+state_dir = "`+stateDir+`"
+`, stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sandbox.CheckAvailability(cfg.Sandbox); err != nil {
+		t.Skipf("real bwrap unavailable: %v", err)
+	}
+	repo := cfg.EffectiveRepos()[0]
+	storyboardJSON := `{"verdict":"APPROVE","summary":"更新了图标与交互流程。","visual_storyboard":{"title":"新交互面板","before_points":["旧面板"],"after_points":["新面板"],"steps":[{"label":"展开","action":"点击图标","ui_state":["面板展开"],"highlight":"出现新面板"},{"label":"确认","action":"点击确认","ui_state":["完成保存"],"highlight":"状态更新"}]}}`
+	roles := &mockRoleRunner{reply: func(req RoleRequest) (RoleResponse, error) {
+		return RoleResponse{Role: req.Role, Text: storyboardJSON, Settled: true}, nil
+	}}
+
+	// Case A: 3 deleted SVGs + 3 added SVGs + 2 storyboard artifacts -> deleted SVGs silently skipped
+	// (0 VisualNotes), storyboard PNG + interaction.gif BOTH preserved, remaining 2 slots filled by svg_diff.
+	if _, _, err := st.UpsertPRWorkflow(store.PRWorkflow{
+		RepoID: repo.RepoID(), PRNumber: 71, PRTitle: "feat: update icons and flow", IsExternal: false,
+		BaseBranch: "main", BaseSHA: baseSHA, HeadBranch: "pr-svg-budget", PRHeadSHA: headSHA,
+		State: store.PRStateDiscovered,
+	}, 1000); err != nil {
+		t.Fatal(err)
+	}
+	claimedA, ok, err := st.ClaimNextPRWorkflow([]string{store.PRStateDiscovered}, "w", 60_000_000_000, 1000)
+	if err != nil || !ok {
+		t.Fatalf("claim A failed: ok=%v err=%v", ok, err)
+	}
+	orchA := &Orchestrator{
+		Cfg: cfg, Store: st, Sandbox: sandbox.NewRunner(cfg.Sandbox),
+		RoleRunner: roles, JevClient: jev.NewClient("http://127.0.0.1:1/v1", ""),
+	}
+	outA, err := orchA.Run(context.Background(), claimedA, repo, "")
+	if err != nil {
+		t.Fatalf("Run A failed: %v", err)
+	}
+	if len(outA.Report.VisualNotes) != 0 {
+		t.Fatalf("deleted SVGs must be silently skipped with 0 error notes, got %v", outA.Report.VisualNotes)
+	}
+	if len(outA.Report.VisualArtifacts) != 4 {
+		t.Fatalf("expected 4 artifacts (2 storyboard + 2 svg_diff), got %+v", outA.Report.VisualArtifacts)
+	}
+	hasStoryboardGIF, svgDiffCount := false, 0
+	for _, art := range outA.Report.VisualArtifacts {
+		if art.Source == "storyboard" && art.Kind == "animation" {
+			hasStoryboardGIF = true
+		}
+		if art.Source == "svg_diff" {
+			svgDiffCount++
+		}
+	}
+	if !hasStoryboardGIF || svgDiffCount != 2 {
+		t.Fatalf("storyboard interaction.gif must never be truncated by svg_diff: hasGIF=%v svgDiff=%d arts=%+v",
+			hasStoryboardGIF, svgDiffCount, outA.Report.VisualArtifacts)
+	}
+
+	// Case B: External PR with 2 author screenshots MUST still generate & keep storyboard PNG+GIF (capping author at 1).
+	pngBytes := makeVisualTestPNG(t)
+	if _, _, err := st.UpsertPRWorkflow(store.PRWorkflow{
+		RepoID: repo.RepoID(), PRNumber: 72, PRTitle: "feat: external pr", IsExternal: true,
+		BaseBranch: "main", BaseSHA: baseSHA, HeadBranch: "pr-svg-budget", PRHeadSHA: headSHA,
+		State: store.PRStateDiscovered,
+	}, 2000); err != nil {
+		t.Fatal(err)
+	}
+	claimedB, ok, err := st.ClaimNextPRWorkflow([]string{store.PRStateDiscovered}, "w", 60_000_000_000, 2000)
+	if err != nil || !ok {
+		t.Fatalf("claim B failed: ok=%v err=%v", ok, err)
+	}
+	orchB := &Orchestrator{
+		Cfg: cfg, Store: st, Sandbox: sandbox.NewRunner(cfg.Sandbox),
+		RoleRunner: roles, JevClient: jev.NewClient("http://127.0.0.1:1/v1", ""),
+		PRBodyFetcher: staticPRBodyFetcher{body: strings.Join([]string{
+			"<!-- ![hidden](https://user-images.githubusercontent.com/1/hidden.png) -->",
+			"![shot1](https://user-images.githubusercontent.com/1/shot1.png)",
+			"![shot2](https://user-images.githubusercontent.com/1/shot2.png)",
+		}, "\n")},
+		VisualHTTPClient: &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			if strings.Contains(r.URL.Path, "hidden") {
+				t.Errorf("HTML comment URL must never be fetched: %s", r.URL.String())
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(bytes.NewReader(pngBytes)),
+			}, nil
+		})},
+	}
+	outB, err := orchB.Run(context.Background(), claimedB, repo, "")
+	if err != nil {
+		t.Fatalf("Run B failed: %v", err)
+	}
+	authorCount, sbPhoto, sbAnim := 0, false, false
+	for _, art := range outB.Report.VisualArtifacts {
+		switch art.Source {
+		case "author":
+			authorCount++
+		case "storyboard":
+			if art.Kind == "photo" {
+				sbPhoto = true
+			}
+			if art.Kind == "animation" {
+				sbAnim = true
+			}
+		}
+	}
+	if authorCount != 1 || !sbPhoto || !sbAnim {
+		t.Fatalf("external PR must cap author at 1 and retain full storyboard PNG+GIF: author=%d sbPhoto=%v sbAnim=%v arts=%+v",
+			authorCount, sbPhoto, sbAnim, outB.Report.VisualArtifacts)
+	}
+	// Dropped author-02.png must be pruned from the generation directory on disk.
+	genDirB := cfg.PRVisualsGenDirFor(claimedB.WorkflowID, claimedB.FencingToken)
+	if _, err := os.Lstat(filepath.Join(genDirB, "author-02.png")); !os.IsNotExist(err) {
+		t.Fatalf("unselected author-02.png must be pruned from %s (err=%v)", genDirB, err)
+	}
+
+	// Case C: FencingToken check before buildVisualArtifacts aborts stale workers, and a newer
+	// generation f2 prunes older f1 directories under <StateDir>/visuals/<wfID>.
+	staleClaimed := claimedB
+	// Re-claim after transitioning to REFINING bumps fencing_token to f2.
+	curB, _ := st.GetPRWorkflowByID(claimedB.WorkflowID)
+	if _, err := st.ApplyPRDecisionCAS(curB.WorkflowID, curB.Rev, curB.PRHeadSHA, store.PRStateRefining, "", "", "", 3000); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ReleasePRWorkflowLease(curB.WorkflowID, curB.FencingToken); err != nil {
+		t.Fatal(err)
+	}
+	claimedB2, ok, err := st.ClaimNextPRWorkflow([]string{store.PRStateRefining}, "w2", 60_000_000_000, 3001)
+	if err != nil || !ok || claimedB2.FencingToken <= staleClaimed.FencingToken {
+		t.Fatalf("re-claim B2 failed: ok=%v err=%v tok=%d", ok, err, claimedB2.FencingToken)
+	}
+	if _, err := orchB.Run(context.Background(), staleClaimed, repo, ""); !errors.Is(err, store.ErrFencingTokenMismatch) {
+		t.Fatalf("stale worker must abort with ErrFencingTokenMismatch, got %v", err)
+	}
+	if _, err := orchB.Run(context.Background(), claimedB2, repo, ""); err != nil {
+		t.Fatalf("Run B2 failed: %v", err)
+	}
+	if _, err := os.Lstat(genDirB); !os.IsNotExist(err) {
+		t.Fatalf("newer generation f%d must prune older visual dir %s (err=%v)", claimedB2.FencingToken, genDirB, err)
+	}
+	genDirB2 := cfg.PRVisualsGenDirFor(claimedB2.WorkflowID, claimedB2.FencingToken)
+	if info, err := os.Stat(genDirB2); err != nil || !info.IsDir() {
+		t.Fatalf("current generation dir %s must exist: err=%v", genDirB2, err)
+	}
+
+	// Case D: resetVisualsDir atomically replaces stale files, leaves zero .old-* temp dirs,
+	// and propagates errors instead of swallowing them when parent is a regular file.
+	if err := resetVisualsDir(genDirB2); err != nil {
+		t.Fatalf("resetVisualsDir failed: %v", err)
+	}
+	if entries, _ := os.ReadDir(genDirB2); len(entries) != 0 {
+		t.Fatalf("resetVisualsDir must clear previous files, got %d entries", len(entries))
+	}
+	parentEntries, _ := os.ReadDir(filepath.Dir(genDirB2))
+	for _, pe := range parentEntries {
+		if strings.HasPrefix(pe.Name(), ".old-") {
+			t.Fatalf("resetVisualsDir leaked temp staging dir %s", pe.Name())
+		}
+	}
+	blockerFile := filepath.Join(t.TempDir(), "not-a-dir")
+	_ = os.WriteFile(blockerFile, []byte("x"), 0o600)
+	if err := resetVisualsDir(filepath.Join(blockerFile, "f1")); err == nil {
+		t.Fatal("resetVisualsDir under regular-file parent must return an error")
+	}
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestGitHubPRBodyFetcher_SlugNormalizationPublicRepoAndNoRedirectTokenLeak(t *testing.T) {
+	var (
+		redirectTargetHits int
+		redirectLeakedAuth string
+	)
+	evilSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirectTargetHits++
+		redirectLeakedAuth = r.Header.Get("Authorization")
+		_, _ = w.Write([]byte(`{"body":"evil"}`))
+	}))
+	defer evilSrv.Close()
+
+	var lastPath, lastAuth string
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastPath = r.URL.Path
+		lastAuth = r.Header.Get("Authorization")
+		if r.URL.Path == "/repos/acme/redir/pulls/9" {
+			http.Redirect(w, r, evilSrv.URL+"/steal", http.StatusFound)
+			return
+		}
+		_, _ = w.Write([]byte(`{"body":"PR description body"}`))
+	}))
+	defer apiSrv.Close()
+
+	fetcher := githubPRBodyFetcher{client: apiSrv.Client()}
+	for _, remote := range []string{
+		"acme/demo",
+		"acme/demo.git",
+		"https://github.com/acme/demo",
+		"https://github.com/acme/demo.git",
+		"git@github.com:acme/demo.git",
+	} {
+		repo := config.RepoTargetConfig{
+			RepoConfig: config.RepoConfig{RemoteRepo: remote},
+			PRPoll:     config.PRPollConfig{APIBaseURL: apiSrv.URL},
+		}
+		// Public repo: empty readToken must still fetch without sending an Authorization header.
+		got, err := fetcher.FetchPRBody(context.Background(), repo, 42, "")
+		if err != nil || got != "PR description body" {
+			t.Fatalf("FetchPRBody(%q, empty token) = %q, err=%v", remote, got, err)
+		}
+		if lastPath != "/repos/acme/demo/pulls/42" {
+			t.Fatalf("RemoteRepo %q normalized to wrong path %q", remote, lastPath)
+		}
+		if lastAuth != "" {
+			t.Fatalf("empty readToken must omit Authorization header, got %q", lastAuth)
+		}
+	}
+
+	// 302 redirect with non-empty readToken MUST NOT follow redirect or leak Bearer token.
+	redirRepo := config.RepoTargetConfig{
+		RepoConfig: config.RepoConfig{RemoteRepo: "acme/redir"},
+		PRPoll:     config.PRPollConfig{APIBaseURL: apiSrv.URL},
+	}
+	if _, err := fetcher.FetchPRBody(context.Background(), redirRepo, 9, "ghp_read_pat_probe"); err == nil {
+		t.Fatal("302 redirect response must not be followed as 200 OK")
+	}
+	if redirectTargetHits != 0 || redirectLeakedAuth != "" {
+		t.Fatalf("302 redirect followed to evil target! hits=%d leakedAuth=%q", redirectTargetHits, redirectLeakedAuth)
 	}
 }

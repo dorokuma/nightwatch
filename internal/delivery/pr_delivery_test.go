@@ -844,3 +844,68 @@ func TestPRIntentClassifier_FixedASCIIBoundariesAndChineseQuestionWords(t *testi
 		}
 	}
 }
+
+func TestTelegramChannel_MediaCaptionPlainTextAnd1000RuneClamp(t *testing.T) {
+	type capturedUpload struct {
+		method    string
+		parseMode string
+		hasParse  bool
+		caption   string
+	}
+	var (
+		mu      sync.Mutex
+		uploads []capturedUpload
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseMultipartForm(2 << 20); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		_, hasParse := r.MultipartForm.Value["parse_mode"]
+		parseMode := r.FormValue("parse_mode")
+		if hasParse {
+			// Real Telegram Bot API returns HTTP 400 on unescaped '&' or unclosed '<' under HTML parse_mode,
+			// and renders <a href="..."> phishing links if HTML parse_mode is enabled.
+			http.Error(w, `{"ok":false,"description":"Bad Request: can't parse entities"}`, http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		uploads = append(uploads, capturedUpload{
+			method:    strings.TrimPrefix(r.URL.Path, "/botTEST/"),
+			parseMode: parseMode,
+			hasParse:  hasParse,
+			caption:   r.FormValue("caption"),
+		})
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":303}}`))
+	}))
+	defer srv.Close()
+
+	ch := &delivery.TelegramChannel{BotToken: "TEST", APIBaseURL: srv.URL}
+	caption := `真实图标渲染：icons/<a href="https://evil.example">钓鱼</a>&raw<tag.svg ` + strings.Repeat("说", 1200)
+	msgID, err := ch.SendPhotoInThread(context.Background(), "-100", 777, "svg-diff-01.png", []byte("PNGDATA"), caption, true)
+	if err != nil || msgID != 303 {
+		t.Fatalf("SendPhotoInThread must omit parse_mode and succeed: msgID=%d err=%v", msgID, err)
+	}
+	animID, err := ch.SendAnimationInThread(context.Background(), "-100", 777, "demo.gif", []byte("GIF89a"), caption, true)
+	if err != nil || animID != 303 {
+		t.Fatalf("SendAnimationInThread must omit parse_mode and succeed: msgID=%d err=%v", animID, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(uploads) != 2 {
+		t.Fatalf("expected 2 media uploads, got %d", len(uploads))
+	}
+	for i, u := range uploads {
+		if u.hasParse || u.parseMode != "" {
+			t.Fatalf("upload %d (%s) must not include parse_mode, got %q", i, u.method, u.parseMode)
+		}
+		runeCount := len([]rune(u.caption))
+		if runeCount == 0 || runeCount > 1000 {
+			t.Fatalf("upload %d (%s) caption rune count = %d, want 1..1000", i, u.method, runeCount)
+		}
+		if !strings.Contains(u.caption, `<a href="https://evil.example">钓鱼</a>&raw<tag.svg`) {
+			t.Fatalf("upload %d (%s) plain-text caption prefix altered: %q", i, u.method, u.caption[:80])
+		}
+	}
+}

@@ -244,6 +244,44 @@ type PRAuditConfig struct {
 	MaxChangedFiles int      `toml:"max_changed_files"`
 	MaxChangedLines int      `toml:"max_changed_lines"`
 	ProtectedPaths  []string `toml:"protected_paths"`
+	// RoleTimeoutSec bounds one sandboxed LLM audit role (default 900s, clamped to [60, 3600]).
+	RoleTimeoutSec int `toml:"role_timeout_sec"`
+	// VisualPreview enables automatic visual evidence generation (nil defaults to true).
+	VisualPreview *bool `toml:"visual_preview"`
+	// PreviewCmd is an optional host-configured real-device capture command executed inside
+	// the offline unprivileged bwrap sandbox (outputs into $NIGHTWATCH_PREVIEW_DIR).
+	PreviewCmd string `toml:"preview_cmd"`
+}
+
+const (
+	defaultRoleTimeoutSec = 900
+	minRoleTimeoutSec     = 60
+	maxRoleTimeoutSec     = 3600
+)
+
+// EffectiveRoleTimeout resolves the per-role audit timeout with safe bounds: unset or <= 0
+// defaults to 15 minutes, values below 60s clamp to 60s, and values above 3600s clamp to 3600s.
+func (a PRAuditConfig) EffectiveRoleTimeout() time.Duration {
+	sec := a.RoleTimeoutSec
+	if sec <= 0 {
+		sec = defaultRoleTimeoutSec
+	}
+	if sec < minRoleTimeoutSec {
+		sec = minRoleTimeoutSec
+	}
+	if sec > maxRoleTimeoutSec {
+		sec = maxRoleTimeoutSec
+	}
+	return time.Duration(sec) * time.Second
+}
+
+// VisualPreviewEnabled reports whether automatic visual previews are enabled (default true;
+// only an explicit false disables them).
+func (a PRAuditConfig) VisualPreviewEnabled() bool {
+	if a.VisualPreview == nil {
+		return true
+	}
+	return *a.VisualPreview
 }
 
 // PRReleaseConfig configures the local-first release engine for one repository.
@@ -1448,6 +1486,41 @@ func (c Config) PRWorktreesRootFor(repoID string) string {
 
 func (c Config) ArtifactsRootFor(repoID string) string {
 	return filepath.Join(c.Daemon.StateDir, "artifacts", repoID)
+}
+
+// PRVisualsDirFor returns the per-workflow visual artifact directory under
+// <StateDir>/visuals/<sanitizedWorkflowID>. Only [a-zA-Z0-9_-] is kept; empty IDs,
+// path separators, and traversal sequences are rejected by returning "".
+func (c Config) PRVisualsDirFor(workflowID string) string {
+	raw := strings.TrimSpace(workflowID)
+	if raw == "" || raw == "." || raw == ".." || strings.Contains(raw, "..") ||
+		strings.ContainsAny(raw, "/\\\x00") {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range raw {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+			b.WriteRune(r)
+		}
+	}
+	if b.Len() == 0 {
+		return ""
+	}
+	return filepath.Join(c.Daemon.StateDir, "visuals", b.String())
+}
+
+// PRVisualsGenDirFor returns the fencing-token-scoped visual artifact directory
+// <PRVisualsDirFor(workflowID)>/f<fencingToken> (clamping fencingToken <= 0 to f0).
+// Empty or traversal workflow IDs return "".
+func (c Config) PRVisualsGenDirFor(workflowID string, fencingToken int64) string {
+	base := c.PRVisualsDirFor(workflowID)
+	if base == "" {
+		return ""
+	}
+	if fencingToken <= 0 {
+		fencingToken = 0
+	}
+	return filepath.Join(base, fmt.Sprintf("f%d", fencingToken))
 }
 
 func (c Config) WorktreesRoot() string {

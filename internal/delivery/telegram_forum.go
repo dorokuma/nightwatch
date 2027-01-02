@@ -85,6 +85,21 @@ func (t *TelegramChannel) ReopenForumTopic(ctx context.Context, chatID string, t
 // SendDocumentInThread uploads a Markdown (or other) report file into a Forum Topic using
 // pure Go mime/multipart. It shares the same rate limit and 429 retry_after backoff as postJSON.
 func (t *TelegramChannel) SendDocumentInThread(ctx context.Context, chatID string, threadID int64, filename string, data []byte, caption string, silent bool) (int64, error) {
+	return t.sendMultipartInThread(ctx, "sendDocument", "document", chatID, threadID, filename, data, caption, silent)
+}
+
+// SendPhotoInThread uploads a photo into a Forum Topic via sendPhoto.
+func (t *TelegramChannel) SendPhotoInThread(ctx context.Context, chatID string, threadID int64, filename string, data []byte, caption string, silent bool) (int64, error) {
+	return t.sendMultipartInThread(ctx, "sendPhoto", "photo", chatID, threadID, filename, data, caption, silent)
+}
+
+// SendAnimationInThread uploads a GIF animation into a Forum Topic via sendAnimation.
+func (t *TelegramChannel) SendAnimationInThread(ctx context.Context, chatID string, threadID int64, filename string, data []byte, caption string, silent bool) (int64, error) {
+	return t.sendMultipartInThread(ctx, "sendAnimation", "animation", chatID, threadID, filename, data, caption, silent)
+}
+
+// sendMultipartInThread uploads one multipart file field to the given Telegram Bot API method.
+func (t *TelegramChannel) sendMultipartInThread(ctx context.Context, method, fieldName, chatID string, threadID int64, filename string, data []byte, caption string, silent bool) (int64, error) {
 	if chatID == "" {
 		chatID = t.ChatID
 	}
@@ -105,13 +120,12 @@ func (t *TelegramChannel) SendDocumentInThread(ctx context.Context, chatID strin
 		_ = mw.WriteField("message_thread_id", fmt.Sprintf("%d", threadID))
 	}
 	if caption != "" {
-		_ = mw.WriteField("caption", clampTelegramText(caption))
-		_ = mw.WriteField("parse_mode", "HTML")
+		_ = mw.WriteField("caption", clampTelegramCaption(caption))
 	}
 	if silent {
 		_ = mw.WriteField("disable_notification", "true")
 	}
-	part, err := mw.CreateFormFile("document", cleanName)
+	part, err := mw.CreateFormFile(fieldName, cleanName)
 	if err != nil {
 		return 0, err
 	}
@@ -123,7 +137,7 @@ func (t *TelegramChannel) SendDocumentInThread(ctx context.Context, chatID strin
 	}
 	payload := buf.Bytes()
 	contentType := mw.FormDataContentType()
-	endpoint := fmt.Sprintf("%s/bot%s/sendDocument", t.apiBase(), t.BotToken)
+	endpoint := fmt.Sprintf("%s/bot%s/%s", t.apiBase(), t.BotToken, method)
 	maxRetries := t.Max429Retries
 	if maxRetries == 0 {
 		maxRetries = 3
@@ -158,7 +172,7 @@ func (t *TelegramChannel) SendDocumentInThread(ctx context.Context, chatID strin
 			continue
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return 0, fmt.Errorf("telegram sendDocument HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+			return 0, fmt.Errorf("telegram %s HTTP %d: %s", method, resp.StatusCode, strings.TrimSpace(string(body)))
 		}
 		var parsed struct {
 			OK     bool `json:"ok"`
@@ -171,6 +185,15 @@ func (t *TelegramChannel) SendDocumentInThread(ctx context.Context, chatID strin
 		}
 		return parsed.Result.MessageID, nil
 	}
+}
+
+func clampTelegramCaption(s string) string {
+	const limit = 1000
+	runes := []rune(s)
+	if len(runes) <= limit {
+		return s
+	}
+	return string(runes[:limit-1]) + "…"
 }
 
 func sanitizeForumTopicName(name string) string {

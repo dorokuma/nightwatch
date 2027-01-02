@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dorokuma/nightwatch/internal/config"
 )
@@ -279,5 +280,93 @@ func TestStage_PrivatePermsAndOverlayWorkMount(t *testing.T) {
 	restricted := NewRunner(config.SandboxConfig{Driver: "bwrap", BwrapPath: "bwrap", FailClosed: true, AllowedTools: []string{"node"}})
 	if err := restricted.StageRoleTools(st, []string{"pig", "nw-relay"}); err == nil || !strings.Contains(err.Error(), "pig") {
 		t.Fatalf("expected StageRoleTools fail-closed error when pig is excluded, got %v", err)
+	}
+}
+
+func TestSandbox_FontsMountAndExecWithOutputDirIsolation(t *testing.T) {
+	cfg := config.SandboxConfig{Driver: "bwrap", BwrapPath: "bwrap", FailClosed: true, TmpfsSizeMB: 256}
+	joined := strings.Join(MandatoryArgs(cfg), " ")
+	if !strings.Contains(joined, "--ro-bind-try /etc/fonts /etc/fonts") {
+		t.Fatalf("MandatoryArgs must read-only mount /etc/fonts for CJK rendering: %s", joined)
+	}
+
+	runner := NewRunner(cfg)
+	st, cleanup, err := runner.PrepareToolStage(nil, StageOptions{NoTools: true})
+	if err != nil {
+		t.Fatalf("PrepareToolStage: %v", err)
+	}
+	defer cleanup()
+
+	if info, err := os.Stat(st.Out); err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+		if err != nil {
+			t.Fatalf("expected 0700 st.Out, stat error: %v", err)
+		}
+		t.Fatalf("expected 0700 st.Out, got perm=%o", info.Mode().Perm())
+	}
+	// Runner.Exec args must never mount any writable host directory (including st.Out).
+	execArgs := strings.Join(st.BwrapArgs(cfg, "/work", []string{"/bin/true"}), " ")
+	if strings.Contains(execArgs, "/out") || strings.Contains(execArgs, "--bind ") {
+		t.Fatalf("Runner.Exec must stay read-only without --bind: %s", execArgs)
+	}
+	// bwrapArgsWithExtra appends caller-supplied hidden output mounts before --chdir.
+	outArgs := strings.Join(st.bwrapArgsWithExtra(cfg, "/work", []string{"/bin/true"}, []string{"--bind", st.Out, "/run/nw-out-test"}), " ")
+	if !strings.Contains(outArgs, "--bind "+st.Out+" /run/nw-out-test") {
+		t.Fatalf("bwrapArgsWithExtra must bind its output dir at the hidden mount: %s", outArgs)
+	}
+
+	if err := CheckAvailability(cfg); err != nil {
+		t.Skipf("real bwrap unavailable: %v", err)
+	}
+	pngHeader := `\x89PNG\r\n\x1a\n`
+	cmd := []string{"/bin/sh", "-c", `
+set -e
+printf '%s|%s|%d' "$NIGHTWATCH_PREVIEW_DIR" "$XDG_CACHE_HOME" "$([ ! -e /out ] && echo 1 || echo 0)"
+printf '` + pngHeader + `body' > "$NIGHTWATCH_PREVIEW_DIR/keep.png"
+echo secret > "$NIGHTWATCH_PREVIEW_DIR/ignore.txt"
+ln -s "$NIGHTWATCH_PREVIEW_DIR/keep.png" "$NIGHTWATCH_PREVIEW_DIR/symlink.png"
+`}
+	res1, out1, err := runner.ExecWithOutputDir(context.Background(), st, "/work", cmd, nil, 30*time.Second)
+	if out1 != "" {
+		defer os.RemoveAll(out1)
+	}
+	if err != nil || res1.ExitCode != 0 {
+		t.Fatalf("ExecWithOutputDir first run failed: exit=%d err=%v out=%s", res1.ExitCode, err, res1.Stdout)
+	}
+	if strings.TrimSpace(res1.Stdout) != "/tmp/nw-preview|/tmp/xdg|1" {
+		t.Fatalf("expected NIGHTWATCH_PREVIEW_DIR=/tmp/nw-preview, XDG_CACHE_HOME=/tmp/xdg, no /out; got %q", res1.Stdout)
+	}
+	if _, err := os.Stat(filepath.Join(out1, "keep.png")); err != nil {
+		t.Fatalf("expected regular .png harvested into out1: %v", err)
+	}
+	for _, blocked := range []string{"ignore.txt", "symlink.png"} {
+		if _, err := os.Lstat(filepath.Join(out1, blocked)); !os.IsNotExist(err) {
+			t.Fatalf("non-media or symlink %s must never be copied to host outDir (err=%v)", blocked, err)
+		}
+	}
+	if entries, _ := os.ReadDir(st.Out); len(entries) != 0 {
+		t.Fatalf("st.Out must remain untouched by per-invocation output dirs, got %v", entries)
+	}
+
+	// Harvest cap: even if 12 regular .png files exist in /tmp/nw-preview, at most 8 reach host disk.
+	manyCmd := []string{"/bin/sh", "-c", `
+i=1
+while [ "$i" -le 12 ]; do
+  printf '\x89PNG\r\n\x1a\nx' > "$NIGHTWATCH_PREVIEW_DIR/p-$i.png"
+  i=$((i + 1))
+done
+`}
+	res2, out2, err := runner.ExecWithOutputDir(context.Background(), st, "/work", manyCmd, nil, 30*time.Second)
+	if out2 != "" {
+		defer os.RemoveAll(out2)
+	}
+	if err != nil || res2.ExitCode != 0 {
+		t.Fatalf("ExecWithOutputDir second run failed: exit=%d err=%v", res2.ExitCode, err)
+	}
+	if out2 == out1 {
+		t.Fatalf("ExecWithOutputDir must use a fresh isolated output dir per invocation (both %q)", out1)
+	}
+	harvested, err := os.ReadDir(out2)
+	if err != nil || len(harvested) != 8 {
+		t.Fatalf("expected harvest cap of 8 files in host outDir, got %d err=%v", len(harvested), err)
 	}
 }

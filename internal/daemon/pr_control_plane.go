@@ -2,17 +2,24 @@ package daemon
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
+	"io"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/dorokuma/nightwatch/internal/delivery"
 	"github.com/dorokuma/nightwatch/internal/store"
+	"github.com/dorokuma/nightwatch/internal/visual"
 	"github.com/dorokuma/nightwatch/internal/watcher"
 )
 
@@ -167,6 +174,60 @@ func (s *Supervisor) currentPRCardInput(wf store.PRWorkflow) delivery.PRCardInpu
 	return card
 }
 
+// prVisualArtifactJSON mirrors visual.Artifact for parsing persisted AuditReportJSON.
+type prVisualArtifactJSON struct {
+	Kind     string `json:"kind"`
+	Filename string `json:"filename"`
+	Caption  string `json:"caption"`
+	Source   string `json:"source"`
+	SHA256   string `json:"sha256"`
+	Bytes    int64  `json:"bytes"`
+}
+
+func buildPRVisualSummary(arts []prVisualArtifactJSON) string {
+	valid := make([]prVisualArtifactJSON, 0, len(arts))
+	for _, art := range arts {
+		if visual.ValidateArtifactFilename(art.Filename) {
+			valid = append(valid, art)
+		}
+	}
+	if len(valid) == 0 {
+		return ""
+	}
+	realPhotos, storyboard, storyboardHasAnim, svgDiff := 0, 0, false, 0
+	for _, art := range valid {
+		switch strings.TrimSpace(art.Source) {
+		case "preview_cmd", "author":
+			realPhotos++
+		case "storyboard":
+			storyboard++
+			if strings.EqualFold(strings.TrimSpace(art.Kind), "animation") {
+				storyboardHasAnim = true
+			}
+		case "svg_diff":
+			svgDiff++
+		}
+	}
+	var parts []string
+	if realPhotos > 0 {
+		parts = append(parts, fmt.Sprintf("已附 %d 份实拍效果图", realPhotos))
+	}
+	if storyboard > 0 {
+		if storyboardHasAnim {
+			parts = append(parts, fmt.Sprintf("已附 %d 份交互示意图与演示动图", storyboard))
+		} else {
+			parts = append(parts, fmt.Sprintf("已附 %d 份交互示意图", storyboard))
+		}
+	}
+	if svgDiff > 0 {
+		parts = append(parts, fmt.Sprintf("已附 %d 份真实图标对比图", svgDiff))
+	}
+	if len(parts) == 0 {
+		parts = append(parts, fmt.Sprintf("已附 %d 份可视化预览", len(valid)))
+	}
+	return strings.Join(parts, "、") + "，详见下方"
+}
+
 // applyPRGateEvidence parses AuditReportJSON and GoGateEvidenceJSON (the deterministic Go gate
 // evidence source of truth) into a PRCardInput. Any non-empty but malformed JSON or field type
 // mismatch is treated as FAIL-CLOSED, never as a clean card.
@@ -191,15 +252,16 @@ func applyPRGateEvidence(card *delivery.PRCardInput, wf store.PRWorkflow) {
 	}
 	if strings.TrimSpace(wf.AuditReportJSON) != "" {
 		var report struct {
-			Summary           string   `json:"summary"`
-			GoEvidenceSummary string   `json:"go_evidence_summary"`
-			ReviewerVerdict   string   `json:"reviewer_verdict"`
-			OracleVerdict     string   `json:"oracle_verdict"`
-			MustFix           []string `json:"must_fix"`
-			NonBugfix         []string `json:"non_bugfix"`
-			ShouldFix         []string `json:"should_fix"`
-			ConsiderInbox     []string `json:"consider_inbox"`
-			ProtectedPathsHit []string `json:"protected_paths_hit"`
+			Summary           string                 `json:"summary"`
+			GoEvidenceSummary string                 `json:"go_evidence_summary"`
+			ReviewerVerdict   string                 `json:"reviewer_verdict"`
+			OracleVerdict     string                 `json:"oracle_verdict"`
+			MustFix           []string               `json:"must_fix"`
+			NonBugfix         []string               `json:"non_bugfix"`
+			ShouldFix         []string               `json:"should_fix"`
+			ConsiderInbox     []string               `json:"consider_inbox"`
+			ProtectedPathsHit []string               `json:"protected_paths_hit"`
+			VisualArtifacts   []prVisualArtifactJSON `json:"visual_artifacts"`
 		}
 		if err := json.Unmarshal([]byte(wf.AuditReportJSON), &report); err != nil {
 			card.ParseError = true
@@ -214,6 +276,7 @@ func applyPRGateEvidence(card *delivery.PRCardInput, wf store.PRWorkflow) {
 			card.GoEvidenceSummary = report.GoEvidenceSummary
 			card.ReviewerVerdict = report.ReviewerVerdict
 			card.OracleVerdict = report.OracleVerdict
+			card.VisualSummary = buildPRVisualSummary(report.VisualArtifacts)
 		}
 	}
 	if strings.TrimSpace(wf.GoGateEvidenceJSON) != "" {
@@ -380,17 +443,129 @@ func (s *Supervisor) renderPRCardGeneration(ctx context.Context, tc *delivery.Te
 	if wf.TGReportDocMsgID == 0 &&
 		(wf.State == store.PRStateAwaitingTGDecision || wf.State == store.PRStateBlockedProtected) &&
 		len(strings.TrimSpace(wf.AuditReportJSON)) > 200 {
+		s.sendPRVisualArtifacts(ctx, tc, wf, threadID)
 		filename := fmt.Sprintf("pr-%d-%s-audit.md", wf.PRNumber, shortPRSHA(wf.PRHeadSHA))
 		docID, err := tc.SendDocumentInThread(ctx, tc.ChatID, threadID, filename,
 			[]byte(renderPRReportMarkdown(wf.AuditReportJSON)),
 			fmt.Sprintf("📄 PR #%d 完整中文审计报告", wf.PRNumber), true)
 		if err == nil && docID > 0 {
-			_ = s.store.UpdatePRWorkflowTG(wf.WorkflowID, store.PRWorkflowTGUpdate{
-				TGReportDocMsgID:     &docID,
-				ExpectedFencingToken: &wf.FencingToken,
-				ExpectedRev:          &wf.Rev,
-			}, nowMs)
+			_ = s.store.SetPRWorkflowReportDocMsgIDIfCurrent(wf.WorkflowID, wf.FencingToken, wf.AuditReportJSON, docID, nowMs)
 		}
+	}
+}
+
+// sendPRVisualArtifacts pushes validated visual artifacts for one fencing-scoped audit generation
+// into the PR Forum Topic. Every filename/path/type/size/SHA-256 is re-validated from disk (no
+// symlinks), per-artifact .sent-<sha256> markers prevent duplicate sends if sendDocument retries,
+// and any single failure is skipped without blocking the .md report upload.
+func (s *Supervisor) sendPRVisualArtifacts(ctx context.Context, tc *delivery.TelegramChannel, wf store.PRWorkflow, threadID int64) {
+	var report struct {
+		VisualArtifacts []prVisualArtifactJSON `json:"visual_artifacts"`
+	}
+	if err := json.Unmarshal([]byte(wf.AuditReportJSON), &report); err != nil || len(report.VisualArtifacts) == 0 {
+		return
+	}
+	dir := s.cfg.PRVisualsGenDirFor(wf.WorkflowID, wf.FencingToken)
+	if dir == "" {
+		return
+	}
+	sent := 0
+	for _, art := range report.VisualArtifacts {
+		if sent >= 4 {
+			break
+		}
+		if !visual.ValidateArtifactFilename(art.Filename) || art.Bytes < 0 {
+			continue
+		}
+		path := filepath.Join(dir, art.Filename)
+		info, err := os.Lstat(path)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			continue
+		}
+		limit := int64(visual.MaxPhotoBytes)
+		if strings.HasSuffix(strings.ToLower(art.Filename), ".gif") {
+			limit = visual.MaxGIFBytes
+		}
+		if info.Size() <= 0 || info.Size() > limit {
+			continue
+		}
+		if art.Bytes > 0 && info.Size() != art.Bytes {
+			continue
+		}
+		data, rerr := readVisualFileNoFollow(path, limit)
+		if rerr != nil || !visualMediaMagicOK(data, art.Filename) {
+			continue
+		}
+		if art.Bytes > 0 && int64(len(data)) != art.Bytes {
+			continue
+		}
+		sum := sha256.Sum256(data)
+		actualSHA := hex.EncodeToString(sum[:])
+		if wantSHA := strings.TrimSpace(art.SHA256); wantSHA != "" && !strings.EqualFold(wantSHA, actualSHA) {
+			continue
+		}
+		markerPath := filepath.Join(dir, ".sent-"+actualSHA)
+		if _, mErr := os.Lstat(markerPath); mErr == nil {
+			sent++
+			continue
+		}
+		caption := strings.TrimSpace(art.Caption)
+		if caption == "" {
+			caption = fmt.Sprintf("PR #%d 可视化预览", wf.PRNumber)
+		}
+		switch strings.ToLower(strings.TrimSpace(art.Kind)) {
+		case "animation":
+			if _, err := tc.SendAnimationInThread(ctx, tc.ChatID, threadID, art.Filename, data, caption, true); err == nil {
+				writeVisualSentMarker(markerPath)
+				sent++
+			}
+		case "photo":
+			if _, err := tc.SendPhotoInThread(ctx, tc.ChatID, threadID, art.Filename, data, caption, true); err == nil {
+				writeVisualSentMarker(markerPath)
+				sent++
+			}
+		}
+	}
+}
+
+func writeVisualSentMarker(markerPath string) {
+	fd, err := syscall.Open(markerPath, syscall.O_CREAT|syscall.O_WRONLY|syscall.O_TRUNC|syscall.O_NOFOLLOW, 0o600)
+	if err == nil {
+		_ = syscall.Close(fd)
+	}
+}
+
+func readVisualFileNoFollow(path string, limit int64) ([]byte, error) {
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > limit {
+		return nil, errors.New("invalid visual file")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, errors.New("visual file exceeds size limit")
+	}
+	return data, nil
+}
+
+func visualMediaMagicOK(data []byte, filename string) bool {
+	switch strings.ToLower(filepath.Ext(filename)) {
+	case ".png":
+		return len(data) >= 8 && string(data[:8]) == "\x89PNG\r\n\x1a\n"
+	case ".gif":
+		return len(data) >= 6 && (string(data[:6]) == "GIF87a" || string(data[:6]) == "GIF89a")
+	case ".jpg":
+		return len(data) >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF
+	default:
+		return false
 	}
 }
 
@@ -854,7 +1029,8 @@ func (s *Supervisor) startPRTopicCloseLoop(ctx context.Context) {
 	}()
 }
 
-// SweepPRTopicClose closes Forum Topics whose 24h deadline has elapsed.
+// SweepPRTopicClose closes Forum Topics whose 24h deadline has elapsed and reclaims visual
+// artifact directories belonging to terminal or expired-deployed workflows.
 func (s *Supervisor) SweepPRTopicClose(ctx context.Context) {
 	nowMs := time.Now().UnixMilli()
 	due, err := s.store.ListPRWorkflowsDueForTopicClose(nowMs, 50)
@@ -865,6 +1041,69 @@ func (s *Supervisor) SweepPRTopicClose(ctx context.Context) {
 				_ = tc.CloseForumTopic(ctx, tc.ChatID, wf.TGThreadID)
 			}
 			_ = s.store.MarkPRWorkflowTopicClosed(wf.WorkflowID, nowMs)
+			if dir := s.cfg.PRVisualsDirFor(wf.WorkflowID); dir != "" {
+				_ = os.RemoveAll(dir)
+			}
+		}
+	}
+	s.cleanupPRVisuals(ctx)
+}
+
+// cleanupPRVisuals reclaims <StateDir>/visuals/<wfID> directories for terminal PR workflows
+// (REJECTED, CLOSED_UPSTREAM, COMPLETED, FAILED), DEPLOYED workflows past their Topic close
+// window, and orphan directories absent from state.db. Active, awaiting-decision, and
+// BLOCKED_PROTECTED_PATH workflows are strictly preserved.
+func (s *Supervisor) cleanupPRVisuals(ctx context.Context) {
+	if strings.TrimSpace(s.cfg.Daemon.StateDir) == "" {
+		return
+	}
+	visualsRoot := filepath.Join(s.cfg.Daemon.StateDir, "visuals")
+	entries, err := os.ReadDir(visualsRoot)
+	if err != nil || len(entries) == 0 {
+		return
+	}
+	states, err := s.store.ListPRWorkflowVisualStates()
+	if err != nil {
+		return
+	}
+	byDirName := make(map[string]store.PRWorkflowVisualState, len(states))
+	for _, st := range states {
+		if dir := s.cfg.PRVisualsDirFor(st.WorkflowID); dir != "" {
+			byDirName[filepath.Base(dir)] = st
+		}
+	}
+	closeHours := s.cfg.Delivery.Telegram.CloseTopicAfterHours
+	if closeHours <= 0 {
+		closeHours = 24
+	}
+	closeWindowMs := int64(closeHours) * int64(time.Hour/time.Millisecond)
+	nowMs := time.Now().UnixMilli()
+	for _, entry := range entries {
+		if ctx != nil && ctx.Err() != nil {
+			return
+		}
+		name := entry.Name()
+		if name == "" || name == "." || name == ".." || strings.Contains(name, "..") || strings.ContainsAny(name, "/\\\x00") {
+			continue
+		}
+		st, exists := byDirName[name]
+		shouldRemove := false
+		if !exists {
+			shouldRemove = true
+		} else {
+			switch st.State {
+			case store.PRStateRejected, store.PRStateClosedUpstream, store.PRStateCompleted, store.PRStateFailed:
+				shouldRemove = true
+			case store.PRStateDeployed:
+				if st.TopicCloseDueMs > 0 {
+					shouldRemove = st.TopicCloseDueMs <= nowMs
+				} else {
+					shouldRemove = nowMs-st.UpdatedAtMs >= closeWindowMs
+				}
+			}
+		}
+		if shouldRemove {
+			_ = os.RemoveAll(filepath.Join(visualsRoot, name))
 		}
 	}
 }
