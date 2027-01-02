@@ -5,7 +5,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"image"
 	"image/color"
 	"image/gif"
@@ -19,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -123,14 +126,14 @@ func TestNormalizeStoryboard_TrimsBoundsDefaultsAndRejectsEmpty(t *testing.T) {
 }
 
 func TestValidateArtifactFilename_StrictWhitelist(t *testing.T) {
-	for _, good := range []string{"a.png", "A-b_1.2.gif", "x.jpg", "storyboard-before-after-01.png"} {
+	for _, good := range []string{"a.png", "A-b_1.2.gif", "x.jpg", "storyboard-before-after-01.png", "storyboard-interaction-01.mp4"} {
 		if !ValidateArtifactFilename(good) {
 			t.Fatalf("expected valid filename %q", good)
 		}
 	}
 	for _, bad := range []string{
 		"", ".hidden.png", "-dash.png", "_under.png", "a..png", "../a.png", "a/b.png", "a\\b.png",
-		"a\x00.png", "a.svg", "a.PNG", "a.png ", "a", "a.", strings.Repeat("a", 90) + ".png",
+		"a\x00.png", "a.svg", "a.PNG", "a.MP4", "a.png ", "a", "a.", strings.Repeat("a", 90) + ".png",
 	} {
 		if ValidateArtifactFilename(bad) {
 			t.Fatalf("expected invalid filename %q to be rejected", bad)
@@ -224,14 +227,22 @@ func TestCollectSafeMedia_RejectsUnsafeAndCopiesValid(t *testing.T) {
 	dst := t.TempDir()
 	validPNG := makeTestPNG(t, 4, 4)
 	validGIF := makeTestGIF(t)
+	// 5.5 MiB valid ISO BMFF ftyp .mp4 (> MaxPhotoBytes 5 MiB, <= MaxGIFBytes 8 MiB) proves .mp4 uses 8 MiB animation limit.
+	validMP4 := append([]byte("\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2"), bytes.Repeat([]byte{0x00}, 5500*1024)...)
 	if err := os.WriteFile(filepath.Join(src, "a.png"), validPNG, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(src, "b.gif"), validGIF, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	// Unsafe/invalid entries: symlink, directory, bad magic, oversized PNG, unsupported .jpg.
+	if err := os.WriteFile(filepath.Join(src, "c_anim.mp4"), validMP4, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Unsafe/invalid entries: symlinks, directory, bad magic, truncated/bad-boxSize mp4, oversized PNG/MP4, unsupported .jpg.
 	if err := os.Symlink(filepath.Join(src, "a.png"), filepath.Join(src, "link.png")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(src, "c_anim.mp4"), filepath.Join(src, "link.mp4")); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Mkdir(filepath.Join(src, "dir.png"), 0o755); err != nil {
@@ -240,8 +251,21 @@ func TestCollectSafeMedia_RejectsUnsafeAndCopiesValid(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(src, "bad.png"), []byte("NOT A PNG"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(src, "bad_text.mp4"), []byte("PLAIN TEXT NOT AN MP4 FILE"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "bad_short.mp4"), []byte("\x00\x00\x00\x18ftypis"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "bad_boxsize.mp4"), []byte("\x00\x00\x00\x04ftypisom0000"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	oversized := append(append([]byte{}, pngMagic...), bytes.Repeat([]byte{'a'}, MaxPhotoBytes)...)
 	if err := os.WriteFile(filepath.Join(src, "huge.png"), oversized, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oversizedMP4 := append([]byte("\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2"), bytes.Repeat([]byte{0x00}, MaxGIFBytes)...)
+	if err := os.WriteFile(filepath.Join(src, "huge.mp4"), oversizedMP4, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(src, "c.jpg"), []byte{0xFF, 0xD8, 0xFF, 0xE0}, 0o644); err != nil {
@@ -260,12 +284,12 @@ func TestCollectSafeMedia_RejectsUnsafeAndCopiesValid(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CollectSafeMedia: %v", err)
 	}
-	if len(arts) != 2 {
-		t.Fatalf("expected exactly 2 valid artifacts, got %d: %+v", len(arts), arts)
+	if len(arts) != 3 {
+		t.Fatalf("expected exactly 3 valid artifacts (.png + .gif + .mp4), got %d: %+v", len(arts), arts)
 	}
 	for i, art := range arts {
 		wantKind := "photo"
-		if strings.HasSuffix(art.Filename, ".gif") {
+		if strings.HasSuffix(art.Filename, ".gif") || strings.HasSuffix(art.Filename, ".mp4") {
 			wantKind = "animation"
 		}
 		if !ValidateArtifactFilename(art.Filename) || art.Source != "preview_cmd" || art.Kind != wantKind {
@@ -288,6 +312,9 @@ func TestCollectSafeMedia_RejectsUnsafeAndCopiesValid(t *testing.T) {
 	if arts[1].Filename != "test-02.gif" || !strings.Contains(arts[1].Caption, "第 2 张") {
 		t.Fatalf("second artifact naming/caption mismatch: %+v", arts[1])
 	}
+	if arts[2].Filename != "test-03.mp4" || arts[2].Kind != "animation" || !strings.Contains(arts[2].Caption, "第 3 张") {
+		t.Fatalf("third (.mp4) artifact naming/kind/caption mismatch: %+v", arts[2])
+	}
 
 	// maxFiles truncates.
 	arts1, err := CollectSafeMedia(src, t.TempDir(), "cap", "storyboard", "示意图", 1)
@@ -297,6 +324,60 @@ func TestCollectSafeMedia_RejectsUnsafeAndCopiesValid(t *testing.T) {
 	// Missing source dir is an error.
 	if _, err := CollectSafeMedia(filepath.Join(src, "nope"), dst, "x", "storyboard", "", 1); err == nil {
 		t.Fatal("expected error for missing source dir")
+	}
+
+	// Oracle SF-2 ISO/IEC 14496-12 §4.2 & §4.3 FileTypeBox probes: truncated, unaligned, EOF-spanning
+	// (boxSize=0), undersized (<16 for 32-bit, <24 for 64-bit largesize), or out-of-bounds ftyp headers
+	// must all return false from IsValidMP4Header AND be rejected by CollectSafeMedia.
+	invalidMP4Probes := []struct {
+		name string
+		data []byte
+	}{
+		{name: "boxsize_8_undersized", data: []byte("\x00\x00\x00\x08ftypisom0000")},
+		{name: "boxsize_12_undersized", data: []byte("\x00\x00\x00\x0cftypisom0000")},
+		{name: "boxsize_18_unaligned", data: []byte("\x00\x00\x00\x12ftypisom\x00\x00\x02\x00is")},
+		{name: "boxsize_0_eof_shell", data: []byte("\x00\x00\x00\x00ftypisom\x00\x00\x02\x00isom")},
+		{name: "largesize_short_16b", data: []byte("\x00\x00\x00\x01ftyp\x00\x00\x00\x00\x00\x00\x00\x00")},
+		{name: "largesize_4_undersized", data: []byte("\x00\x00\x00\x01ftyp\x00\x00\x00\x00\x00\x00\x00\x04isom\x00\x00\x02\x00")},
+		{name: "largesize_26_unaligned", data: []byte("\x00\x00\x00\x01ftyp\x00\x00\x00\x00\x00\x00\x00\x1aisom\x00\x00\x02\x00is")},
+		{name: "largesize_28_truncated", data: []byte("\x00\x00\x00\x01ftyp\x00\x00\x00\x00\x00\x00\x00\x1cisom\x00\x00\x02\x00")},
+		{name: "ftyp_truncated_24_gt_16", data: []byte("\x00\x00\x00\x18ftypisom\x00\x00\x02\x00")},
+	}
+	badMP4Dir := t.TempDir()
+	for i, tc := range invalidMP4Probes {
+		if IsValidMP4Header(tc.data) {
+			t.Fatalf("invalid MP4 probe %s (%x) must fail IsValidMP4Header", tc.name, tc.data)
+		}
+		probeFile := filepath.Join(badMP4Dir, strconv.Itoa(i)+"-"+tc.name+".mp4")
+		if err := os.WriteFile(probeFile, tc.data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if leaked, err := CollectSafeMedia(badMP4Dir, t.TempDir(), "badmp4", "preview_cmd", "非法动图", len(invalidMP4Probes)); err == nil || len(leaked) != 0 {
+		t.Fatalf("CollectSafeMedia must reject all invalid ISO 14496-12 ftyp probes, got arts=%+v err=%v", leaked, err)
+	}
+
+	// Positive ISO 14496-12 probes: valid 32-bit ftyp (16B minimal & 20B + mdat) and valid 64-bit
+	// boxSize=1 (largesize=24) ftyp must pass IsValidMP4Header and CollectSafeMedia.
+	validMP4Probes := []struct {
+		name string
+		data []byte
+	}{
+		{name: "ftyp32_16b", data: []byte("\x00\x00\x00\x10ftypisom\x00\x00\x02\x00")},
+		{name: "ftyp32_20b_mdat", data: []byte("\x00\x00\x00\x14ftypisom\x00\x00\x02\x00isom\x00\x00\x00\x08mdat")},
+		{name: "ftyp64_largesize24", data: []byte("\x00\x00\x00\x01ftyp\x00\x00\x00\x00\x00\x00\x00\x18isom\x00\x00\x02\x00\x00\x00\x00\x08mdat")},
+	}
+	goodMP4Dir := t.TempDir()
+	for i, tc := range validMP4Probes {
+		if !IsValidMP4Header(tc.data) {
+			t.Fatalf("valid MP4 probe %s (%x) must pass IsValidMP4Header", tc.name, tc.data)
+		}
+		if err := os.WriteFile(filepath.Join(goodMP4Dir, strconv.Itoa(i)+"-"+tc.name+".mp4"), tc.data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if goodArts, err := CollectSafeMedia(goodMP4Dir, t.TempDir(), "goodmp4", "preview_cmd", "合法动图", len(validMP4Probes)); err != nil || len(goodArts) != len(validMP4Probes) {
+		t.Fatalf("CollectSafeMedia expected %d valid 32/64-bit MP4 artifacts, got %+v err=%v", len(validMP4Probes), goodArts, err)
 	}
 }
 
@@ -542,10 +623,13 @@ func TestRenderVisuals_RealSandboxSmoke(t *testing.T) {
 		t.Fatalf("RenderStoryboardMedia real smoke failed: %v", err)
 	}
 	if len(arts) != 2 {
-		t.Fatalf("expected PNG + GIF artifacts, got %d: %+v", len(arts), arts)
+		t.Fatalf("expected PNG + MP4 animation artifacts, got %d: %+v", len(arts), arts)
 	}
 	if arts[0].Kind != "photo" || arts[1].Kind != "animation" || arts[0].Source != "storyboard" || arts[1].Source != "storyboard" {
 		t.Fatalf("unexpected artifact kinds/sources: %+v", arts)
+	}
+	if arts[1].Filename != "storyboard-interaction-01.mp4" {
+		t.Fatalf("expected Telegram-native MP4 animation filename storyboard-interaction-01.mp4, got %q", arts[1].Filename)
 	}
 	pngPath := filepath.Join(dst, arts[0].Filename)
 	pngFile, err := os.Open(pngPath)
@@ -560,21 +644,70 @@ func TestRenderVisuals_RealSandboxSmoke(t *testing.T) {
 	if b := img.Bounds(); b.Dx() != 1200 || b.Dy() != 760 {
 		t.Fatalf("before/after PNG size = %dx%d, want 1200x760", b.Dx(), b.Dy())
 	}
-	gifPath := filepath.Join(dst, arts[1].Filename)
-	gifFile, err := os.Open(gifPath)
+	mp4Path := filepath.Join(dst, arts[1].Filename)
+	mp4Bytes, err := os.ReadFile(mp4Path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	g, err := gif.DecodeAll(gifFile)
-	_ = gifFile.Close()
+	if !IsValidMP4Header(mp4Bytes) {
+		t.Fatalf("rendered MP4 failed ISO 14496-12 ftyp header validation (len=%d, boxSize=%d)",
+			len(mp4Bytes), binary.BigEndian.Uint32(mp4Bytes[:min(len(mp4Bytes), 4)]))
+	}
+	ffprobePath, err := exec.LookPath("ffprobe")
 	if err != nil {
-		t.Fatalf("interaction GIF is not decodable: %v", err)
+		t.Fatalf("ffprobe required for NIGHTWATCH_REAL_SANDBOX_SMOKE=1 MP4 stream validation: %v", err)
 	}
-	if len(g.Image) < 3 {
-		t.Fatalf("expected >=3 animation frames, got %d", len(g.Image))
+	ffprobeJSON, err := exec.Command(ffprobePath, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", mp4Path).CombinedOutput()
+	if err != nil {
+		t.Fatalf("ffprobe failed on %s: %v\n%s", mp4Path, err, string(ffprobeJSON))
 	}
-	if g.LoopCount != 0 {
-		t.Fatalf("expected infinite loop GIF (LoopCount=0), got %d", g.LoopCount)
+	var probe struct {
+		Streams []struct {
+			CodecType    string `json:"codec_type"`
+			CodecName    string `json:"codec_name"`
+			PixFmt       string `json:"pix_fmt"`
+			Width        int    `json:"width"`
+			Height       int    `json:"height"`
+			RFrameRate   string `json:"r_frame_rate"`
+			AvgFrameRate string `json:"avg_frame_rate"`
+			Duration     string `json:"duration"`
+		} `json:"streams"`
+		Format struct {
+			Duration string `json:"duration"`
+		} `json:"format"`
+	}
+	if err := json.Unmarshal(ffprobeJSON, &probe); err != nil {
+		t.Fatalf("unmarshal ffprobe JSON: %v\n%s", err, string(ffprobeJSON))
+	}
+	videoCount, audioCount := 0, 0
+	var videoDurStr string
+	for _, s := range probe.Streams {
+		switch s.CodecType {
+		case "audio":
+			audioCount++
+		case "video":
+			videoCount++
+			if s.CodecName != "h264" || s.PixFmt != "yuv420p" {
+				t.Fatalf("MP4 video stream codec/pix_fmt = %s/%s, want h264/yuv420p", s.CodecName, s.PixFmt)
+			}
+			if s.Width != 960 || s.Height != 600 || s.Width%2 != 0 || s.Height%2 != 0 {
+				t.Fatalf("MP4 video dimensions = %dx%d, want even 960x600", s.Width, s.Height)
+			}
+			if s.RFrameRate != "12/1" || s.AvgFrameRate != "12/1" {
+				t.Fatalf("MP4 frame rate r=%q avg=%q, want 12/1 CFR", s.RFrameRate, s.AvgFrameRate)
+			}
+			videoDurStr = s.Duration
+		}
+	}
+	if audioCount != 0 || videoCount != 1 {
+		t.Fatalf("MP4 streams video=%d audio=%d, want 1 silent video stream and 0 audio streams", videoCount, audioCount)
+	}
+	if strings.TrimSpace(videoDurStr) == "" {
+		videoDurStr = probe.Format.Duration
+	}
+	durSec, err := strconv.ParseFloat(strings.TrimSpace(videoDurStr), 64)
+	if err != nil || durSec <= 5.0 {
+		t.Fatalf("MP4 duration = %q (%.3fs, err=%v), want > 5.0s", videoDurStr, durSec, err)
 	}
 
 	// Verify Chinese rendering inside the sandbox emits no Fontconfig errors.

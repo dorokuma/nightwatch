@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -26,8 +27,10 @@ import (
 const (
 	// MaxPhotoBytes is the unified 5 MiB ceiling for PNG and JPEG visual artifacts.
 	MaxPhotoBytes = 5 << 20
-	// MaxGIFBytes is the unified 8 MiB ceiling for GIF animation artifacts.
+	// MaxGIFBytes is the unified 8 MiB ceiling for GIF and MP4 animation artifacts.
 	MaxGIFBytes = 8 << 20
+	// MaxAnimationBytes aliases MaxGIFBytes for silent MP4 and GIF animation artifacts.
+	MaxAnimationBytes = MaxGIFBytes
 
 	maxCollectDirScanEntries = 64
 	maxStoryboardArtifacts   = 4
@@ -38,7 +41,7 @@ const (
 var pngMagic = []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
 
 // ValidateArtifactFilename enforces a strict whitelist: it must start with an alphanumeric,
-// contain only [a-zA-Z0-9._-], contain no traversal sequence, and end with png/gif/jpg.
+// contain only [a-zA-Z0-9._-], contain no traversal sequence, and end with png/gif/jpg/mp4.
 func ValidateArtifactFilename(name string) bool {
 	if name == "" || len(name) > 85 {
 		return false
@@ -51,7 +54,8 @@ func ValidateArtifactFilename(name string) bool {
 		return false
 	}
 	lower := name
-	if !strings.HasSuffix(lower, ".png") && !strings.HasSuffix(lower, ".gif") && !strings.HasSuffix(lower, ".jpg") {
+	if !strings.HasSuffix(lower, ".png") && !strings.HasSuffix(lower, ".gif") &&
+		!strings.HasSuffix(lower, ".jpg") && !strings.HasSuffix(lower, ".mp4") {
 		return false
 	}
 	dot := strings.LastIndex(lower, ".")
@@ -89,7 +93,7 @@ func sanitizeArtifactPrefix(prefix string) string {
 	return out
 }
 
-// CollectSafeMedia validates and copies regular .png/.gif files from srcDir into dstDir with
+// CollectSafeMedia validates and copies regular .png/.gif/.mp4 files from srcDir into dstDir with
 // bounded directory scanning (at most 64 directory entries), symlink/special-file rejection,
 // magic-number verification, size limits, O_NOFOLLOW reads, atomic writes, and SHA-256 digests.
 func CollectSafeMedia(srcDir, dstDir, prefix, source, captionPrefix string, maxFiles int) ([]Artifact, error) {
@@ -119,7 +123,7 @@ func CollectSafeMedia(srcDir, dstDir, prefix, source, captionPrefix string, maxF
 		}
 		name := entry.Name()
 		ext := strings.ToLower(filepath.Ext(name))
-		if ext != ".png" && ext != ".gif" {
+		if ext != ".png" && ext != ".gif" && ext != ".mp4" {
 			continue
 		}
 		srcPath := filepath.Join(srcDir, name)
@@ -129,7 +133,7 @@ func CollectSafeMedia(srcDir, dstDir, prefix, source, captionPrefix string, maxF
 		}
 		limit := int64(MaxPhotoBytes)
 		kind := "photo"
-		if ext == ".gif" {
+		if ext == ".gif" || ext == ".mp4" {
 			limit = MaxGIFBytes
 			kind = "animation"
 		}
@@ -173,6 +177,28 @@ func CollectSafeMedia(srcDir, dstDir, prefix, source, captionPrefix string, maxF
 	return out, nil
 }
 
+// IsValidMP4Header verifies an ISO/IEC 14496-12 FileTypeBox ("ftyp") at offset 0:
+//   - standard 32-bit box: size >= 16 (8-byte header + major_brand + minor_version), 4-byte aligned, and len(data) >= size;
+//   - 64-bit largesize box (size == 1): largesize >= 24 (16-byte extended header + major_brand + minor_version), 4-byte aligned, and len(data) >= largesize;
+//   - size == 0 at offset 0 is rejected because an EOF-spanning ftyp leaves no room for moov/mdat boxes.
+func IsValidMP4Header(data []byte) bool {
+	if len(data) < 16 || !bytes.Equal(data[4:8], []byte("ftyp")) {
+		return false
+	}
+	switch boxSize := binary.BigEndian.Uint32(data[0:4]); boxSize {
+	case 0:
+		return false
+	case 1:
+		if len(data) < 24 {
+			return false
+		}
+		largeSize := binary.BigEndian.Uint64(data[8:16])
+		return largeSize >= 24 && largeSize%4 == 0 && uint64(len(data)) >= largeSize
+	default:
+		return boxSize >= 16 && boxSize%4 == 0 && uint64(len(data)) >= uint64(boxSize)
+	}
+}
+
 func mediaMagicMatches(data []byte, ext string) bool {
 	switch ext {
 	case ".png":
@@ -181,6 +207,8 @@ func mediaMagicMatches(data []byte, ext string) bool {
 		return len(data) >= 6 && (bytes.HasPrefix(data, []byte("GIF87a")) || bytes.HasPrefix(data, []byte("GIF89a")))
 	case ".jpg":
 		return len(data) >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF
+	case ".mp4":
+		return IsValidMP4Header(data)
 	default:
 		return false
 	}
@@ -266,9 +294,10 @@ func sandboxVisibleTool(name string) (string, error) {
 }
 
 // RenderStoryboardMedia renders the normalized storyboard into a before/after PNG and (when
-// there are >= 2 steps) a looping interaction GIF inside the offline unprivileged bwrap sandbox.
-// Any tool/render failure returns a descriptive error (plus any already-collected artifacts)
-// so callers can degrade gracefully without blocking the audit.
+// there are >= 2 steps) a Telegram-native silent H.264 yuv420p 12 fps CFR +faststart looping MP4
+// (automatically falling back to a 10 fps CFR looping GIF if libx264 is unavailable) inside the
+// offline unprivileged bwrap sandbox. Any tool/render failure returns a descriptive error (plus
+// any already-collected artifacts) so callers can degrade gracefully without blocking the audit.
 func RenderStoryboardMedia(ctx context.Context, sbRunner *sandbox.Runner, sb Storyboard, dstDir, repoName string, prNumber int) ([]Artifact, error) {
 	if sbRunner == nil {
 		return nil, errors.New("沙箱运行器为空")
@@ -330,25 +359,33 @@ func RenderStoryboardMedia(ctx context.Context, sbRunner *sandbox.Runner, sb Sto
 	for i := 1; i <= frameCount; i++ {
 		fmt.Fprintf(&script, "%s -w 960 -f png /work/frame-%02d.svg -o /tmp/frame-%02d.png\n", rsvgPath, i, i)
 	}
-	fmt.Fprintf(&script, "%s -y -loglevel error -framerate 0.45 -i /tmp/frame-%%02d.png -vf \"split[s0][s1];[s0]palettegen=max_colors=128[p];[s1][p]paletteuse=dither=bayer\" -loop 0 /tmp/nw-preview/interaction.gif\n", ffmpegPath)
-	gifRes, gifOutDir, gifErr := sbRunner.ExecWithOutputDir(ctx, st, "/work",
+	fmt.Fprintf(&script, "if ! %s -y -loglevel error -framerate 0.45 -i /tmp/frame-%%02d.png -an \\\n"+
+		"  -vf \"fps=12,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p\" \\\n"+
+		"  -c:v libx264 -profile:v baseline -level 3.1 -preset fast -crf 23 -pix_fmt yuv420p \\\n"+
+		"  -movflags +faststart /tmp/nw-preview/interaction.mp4; then\n"+
+		"  rm -f /tmp/nw-preview/interaction.mp4\n"+
+		"  %s -y -loglevel error -framerate 0.45 -i /tmp/frame-%%02d.png \\\n"+
+		"    -vf \"fps=10,split[s0][s1];[s0]palettegen=max_colors=128[p];[s1][p]paletteuse=dither=bayer\" \\\n"+
+		"    -loop 0 /tmp/nw-preview/interaction.gif\n"+
+		"fi\n", ffmpegPath, ffmpegPath)
+	animRes, animOutDir, animErr := sbRunner.ExecWithOutputDir(ctx, st, "/work",
 		[]string{"/bin/sh", "-c", script.String()}, nil, 120*time.Second)
-	if gifOutDir != "" {
-		defer os.RemoveAll(gifOutDir)
+	if animOutDir != "" {
+		defer os.RemoveAll(animOutDir)
 	}
-	if gifErr != nil {
-		return artifacts, fmt.Errorf("合成循环动图失败: %w", gifErr)
+	if animErr != nil {
+		return artifacts, fmt.Errorf("合成循环动图失败: %w", animErr)
 	}
-	if gifRes.ExitCode != 0 || gifRes.TimedOut {
-		return artifacts, fmt.Errorf("合成循环动图失败（退出码 %d）：%s", gifRes.ExitCode, tailText(gifRes.Stdout, 400))
+	if animRes.ExitCode != 0 || animRes.TimedOut {
+		return artifacts, fmt.Errorf("合成循环动图失败（退出码 %d）：%s", animRes.ExitCode, tailText(animRes.Stdout, 400))
 	}
-	gifArtifacts, gifCollectErr := CollectSafeMedia(gifOutDir, dstDir, "storyboard-interaction", "storyboard",
+	animArtifacts, animCollectErr := CollectSafeMedia(animOutDir, dstDir, "storyboard-interaction", "storyboard",
 		"交互演示动图：操作步骤循环演示（依据代码生成，非实机像素）", 1)
-	_ = os.RemoveAll(gifOutDir)
-	if gifCollectErr != nil {
-		return artifacts, gifCollectErr
+	_ = os.RemoveAll(animOutDir)
+	if animCollectErr != nil {
+		return artifacts, animCollectErr
 	}
-	return append(artifacts, gifArtifacts...), nil
+	return append(artifacts, animArtifacts...), nil
 }
 
 // RenderChangedSVGs rasterizes up to 3 added/modified .svg files from the PR diff inside the

@@ -1364,12 +1364,15 @@ state_dir = "`+stateDir+`"
 		t.Fatalf("orchestrator run failed: %v", err)
 	}
 	if len(out.Report.VisualArtifacts) != 2 {
-		t.Fatalf("expected storyboard PNG + GIF fallback artifacts, got %+v notes=%v", out.Report.VisualArtifacts, out.Report.VisualNotes)
+		t.Fatalf("expected storyboard PNG + MP4/GIF animation fallback artifacts, got %+v notes=%v", out.Report.VisualArtifacts, out.Report.VisualNotes)
 	}
 	kinds := map[string]bool{}
 	for _, art := range out.Report.VisualArtifacts {
 		if art.Source != "storyboard" {
 			t.Fatalf("fallback artifact source must be storyboard: %+v", art)
+		}
+		if art.Kind == "animation" && art.Filename != "storyboard-interaction-01.mp4" && art.Filename != "storyboard-interaction-01.gif" {
+			t.Fatalf("unexpected storyboard animation filename: %+v", art)
 		}
 		kinds[art.Kind] = true
 		path := filepath.Join(cfg.PRVisualsGenDirFor(claimed.WorkflowID, claimed.FencingToken), art.Filename)
@@ -1465,7 +1468,7 @@ state_dir = "`+stateDir+`"
 	}}
 
 	// Case A: 3 deleted SVGs + 3 added SVGs + 2 storyboard artifacts -> deleted SVGs silently skipped
-	// (0 VisualNotes), storyboard PNG + interaction.gif BOTH preserved, remaining 2 slots filled by svg_diff.
+	// (0 VisualNotes), storyboard PNG + interaction animation (.mp4/.gif) BOTH preserved, remaining 2 slots filled by svg_diff.
 	if _, _, err := st.UpsertPRWorkflow(store.PRWorkflow{
 		RepoID: repo.RepoID(), PRNumber: 71, PRTitle: "feat: update icons and flow", IsExternal: false,
 		BaseBranch: "main", BaseSHA: baseSHA, HeadBranch: "pr-svg-budget", PRHeadSHA: headSHA,
@@ -1491,21 +1494,22 @@ state_dir = "`+stateDir+`"
 	if len(outA.Report.VisualArtifacts) != 4 {
 		t.Fatalf("expected 4 artifacts (2 storyboard + 2 svg_diff), got %+v", outA.Report.VisualArtifacts)
 	}
-	hasStoryboardGIF, svgDiffCount := false, 0
+	hasStoryboardAnim, svgDiffCount := false, 0
 	for _, art := range outA.Report.VisualArtifacts {
-		if art.Source == "storyboard" && art.Kind == "animation" {
-			hasStoryboardGIF = true
+		if art.Source == "storyboard" && art.Kind == "animation" &&
+			(art.Filename == "storyboard-interaction-01.mp4" || art.Filename == "storyboard-interaction-01.gif") {
+			hasStoryboardAnim = true
 		}
 		if art.Source == "svg_diff" {
 			svgDiffCount++
 		}
 	}
-	if !hasStoryboardGIF || svgDiffCount != 2 {
-		t.Fatalf("storyboard interaction.gif must never be truncated by svg_diff: hasGIF=%v svgDiff=%d arts=%+v",
-			hasStoryboardGIF, svgDiffCount, outA.Report.VisualArtifacts)
+	if !hasStoryboardAnim || svgDiffCount != 2 {
+		t.Fatalf("storyboard interaction animation (.mp4/.gif) must never be truncated by svg_diff: hasAnim=%v svgDiff=%d arts=%+v",
+			hasStoryboardAnim, svgDiffCount, outA.Report.VisualArtifacts)
 	}
 
-	// Case B: External PR with 2 author screenshots MUST still generate & keep storyboard PNG+GIF (capping author at 1).
+	// Case B: External PR with 2 author screenshots MUST still generate & keep storyboard PNG+animation (capping author at 1).
 	pngBytes := makeVisualTestPNG(t)
 	if _, _, err := st.UpsertPRWorkflow(store.PRWorkflow{
 		RepoID: repo.RepoID(), PRNumber: 72, PRTitle: "feat: external pr", IsExternal: true,
@@ -1550,13 +1554,14 @@ state_dir = "`+stateDir+`"
 			if art.Kind == "photo" {
 				sbPhoto = true
 			}
-			if art.Kind == "animation" {
+			if art.Kind == "animation" &&
+				(art.Filename == "storyboard-interaction-01.mp4" || art.Filename == "storyboard-interaction-01.gif") {
 				sbAnim = true
 			}
 		}
 	}
 	if authorCount != 1 || !sbPhoto || !sbAnim {
-		t.Fatalf("external PR must cap author at 1 and retain full storyboard PNG+GIF: author=%d sbPhoto=%v sbAnim=%v arts=%+v",
+		t.Fatalf("external PR must cap author at 1 and retain full storyboard PNG+animation: author=%d sbPhoto=%v sbAnim=%v arts=%+v",
 			authorCount, sbPhoto, sbAnim, outB.Report.VisualArtifacts)
 	}
 	// Dropped author-02.png must be pruned from the generation directory on disk.

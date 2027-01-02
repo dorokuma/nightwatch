@@ -790,7 +790,7 @@ func (st *Stage) bwrapArgsWithExtra(cfg config.SandboxConfig, workdir string, co
 // ExecWithOutputDir executes a command inside the non-root hardened bwrap sandbox with
 // NIGHTWATCH_PREVIEW_DIR=/tmp/nw-preview (inside the --size bounded sandbox tmpfs) and
 // XDG_CACHE_HOME=/tmp/xdg. A trusted wrapper enforces ulimit -f 16384 and harvests at most 8
-// regular non-symlink .png/.gif files (<= 8 MiB each) from /tmp/nw-preview into a random hidden
+// regular non-symlink .png/.gif/.mp4 files (<= 8 MiB each) from /tmp/nw-preview into a random hidden
 // mount (/run/nw-out-<rand>) after the command exits. It returns the host path of outDir.
 func (r *Runner) ExecWithOutputDir(ctx context.Context, st *Stage, workdir string, command []string, extraEnv []string, timeout time.Duration) (ExecResult, string, error) {
 	if st == nil || strings.TrimSpace(st.Root) == "" {
@@ -841,7 +841,7 @@ mkdir -p /tmp/nw-preview
 "$@"
 rc=$?
 find "$dst" -mindepth 1 -delete 2>/dev/null || true
-find /tmp/nw-preview -mindepth 1 -maxdepth 1 -type f -size +0c -size -8388609c \( -iname '*.png' -o -iname '*.gif' \) ! -name "$(printf '*\n*')" |
+find /tmp/nw-preview -mindepth 1 -maxdepth 1 -type f -size +0c -size -8388609c \( -iname '*.png' -o -iname '*.gif' -o -iname '*.mp4' \) ! -name "$(printf '*\n*')" |
   LC_ALL=C sort | head -n 8 | while IFS= read -r f; do
     [ -n "$f" ] || continue
     [ -f "$f" ] && [ ! -L "$f" ] || continue
